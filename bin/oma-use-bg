@@ -134,6 +134,7 @@ Lifecycle & Parallel Sessions:
   stop                              Stop hidden display and clean up its sockets/processes
   status [--json]                   Show UP/DOWN, resolution, sockets, and open windows
   sessions [--json]                 List all active hidden desktop sessions
+  doctor [--json]                   Check session health, stale sockets/PIDs, and Wayland protocols
   env                               Print shell exports for the hidden display
   clean                             Close all windows inside the hidden display
 
@@ -241,6 +242,80 @@ bg_dims() {
   echo "${d:-1920 1080}"
 }
 
+bg_acquire_lifecycle_lock() {
+  mkdir -p "$BG_STATE_DIR" 2>/dev/null || return 0
+  if command -v flock >/dev/null 2>&1; then
+    exec 9>"$BG_STATE_DIR/.lifecycle.lock"
+    flock -w 10 9 || {
+      echo "oma-use bg: timed out waiting for session lifecycle lock ($BG_SESSION)" >&2
+      exit 1
+    }
+  fi
+}
+
+bg_extract_sway_pid() {
+  local ssock="${1:-}" pid=""
+  pid=$(bg_systemctl show -p MainPID --value "$BG_UNIT" 2>/dev/null || true)
+  if [[ $pid =~ ^[0-9]+$ ]] && (( pid > 1 )); then
+    printf '%s' "$pid"
+    return 0
+  fi
+  if [[ $ssock =~ sway-ipc\.[0-9]+\.([0-9]+)\.sock$ ]]; then
+    printf '%s' "${BASH_REMATCH[1]}"
+    return 0
+  fi
+  return 1
+}
+
+bg_pid_is_bg_compositor() {
+  local pid="${1:-}"
+  [[ $pid =~ ^[0-9]+$ ]] && (( pid > 1 )) || return 1
+  kill -0 "$pid" 2>/dev/null || return 1
+  [[ -r "/proc/$pid/cmdline" ]] || return 1
+  local cmd
+  cmd=$(tr '\0' ' ' <"/proc/$pid/cmdline" 2>/dev/null || true)
+  [[ $cmd == *sway* || $cmd == *"$BG_STATE_DIR/boot.sh"* || $cmd == *dbus-run-session* ]]
+}
+
+bg_terminate_pid() {
+  local pid="${1:-}" i
+  bg_pid_is_bg_compositor "$pid" || return 0
+  kill -TERM "$pid" 2>/dev/null || true
+  for (( i=0; i<20; i++ )); do
+    kill -0 "$pid" 2>/dev/null || return 0
+    sleep 0.05
+  done
+  if bg_pid_is_bg_compositor "$pid"; then
+    kill -KILL "$pid" 2>/dev/null || true
+  fi
+}
+
+bg_read_recorded_pid() {
+  local pid=""
+  if [[ -r $BG_ENV_FILE ]]; then
+    pid=$(awk -F= '/^BG_PID=/{print $2}' "$BG_ENV_FILE" 2>/dev/null | tr -d "'\"")
+    if [[ -z $pid ]]; then
+      local ssock
+      ssock=$(awk -F= '/^BG_SWAYSOCK=/{print $2}' "$BG_ENV_FILE" 2>/dev/null | tr -d "'\"")
+      if [[ $ssock =~ sway-ipc\.[0-9]+\.([0-9]+)\.sock$ ]]; then
+        pid="${BASH_REMATCH[1]}"
+      fi
+    fi
+  fi
+  [[ $pid =~ ^[0-9]+$ ]] && (( pid > 1 )) && printf '%s' "$pid" || true
+}
+
+bg_cleanup_stale_session() {
+  local recorded_pid="${1:-}"
+  [[ -n $recorded_pid ]] || recorded_pid=$(bg_read_recorded_pid)
+  if [[ -n $recorded_pid ]]; then
+    bg_terminate_pid "$recorded_pid"
+  fi
+  rm -f "$BG_ENV_FILE" "$BG_REC_STATE" "$BG_REFS_FILE" \
+    "$BG_STATE_DIR/dbus.env" "$BG_STATE_DIR/xdisplay.env" \
+    "$BG_RT_DIR"/wayland-* "$BG_RT_DIR"/sway-ipc.*.sock "$BG_RT_DIR"/at-spi.sock 2>/dev/null || true
+}
+
 bg_stop_session_units() {
   local sess_tag="bg"
   [[ $BG_SESSION != "default" ]] && sess_tag="bg-${BG_SESSION}"
@@ -254,6 +329,11 @@ bg_stop_session_units() {
   for u in $app_units; do
     bg_systemctl stop "$u" 2>/dev/null || true
     bg_systemctl reset-failed "$u" 2>/dev/null || true
+  done
+  local i
+  for (( i=0; i<20; i++ )); do
+    bg_systemctl is-active --quiet "$BG_UNIT" 2>/dev/null || break
+    sleep 0.05
   done
 }
 
@@ -277,6 +357,8 @@ cmd_start() {
     exit 1
   }
 
+  bg_acquire_lifecycle_lock
+
   if bg_is_up; then
     # Resize existing output if requested
     # shellcheck disable=SC1090
@@ -286,11 +368,14 @@ cmd_start() {
     return 0
   fi
 
+  local stale_pid
+  stale_pid=$(bg_read_recorded_pid)
   bg_stop_session_units
+  bg_cleanup_stale_session "$stale_pid"
 
   mkdir -p "$BG_STATE_DIR/logs" "$BG_RT_DIR" "$BG_CHROME_PROFILE"
   chmod 700 "$BG_RT_DIR"
-  rm -f "$BG_RT_DIR"/wayland-* "$BG_RT_DIR"/sway-ipc.*.sock
+  rm -f "$BG_RT_DIR"/wayland-* "$BG_RT_DIR"/sway-ipc.*.sock "$BG_RT_DIR"/at-spi.sock
 
   local cfg="$BG_STATE_DIR/sway.conf"
   cat >"$cfg" <<EOF
@@ -349,7 +434,7 @@ BOOT
     renderer="$try_ren"
     bg_systemctl stop "$BG_UNIT" 2>/dev/null || true
     bg_systemctl reset-failed "$BG_UNIT" 2>/dev/null || true
-    rm -f "$BG_RT_DIR"/wayland-* "$BG_RT_DIR"/sway-ipc.*.sock "$BG_STATE_DIR/dbus.env"
+    rm -f "$BG_RT_DIR"/wayland-* "$BG_RT_DIR"/sway-ipc.*.sock "$BG_RT_DIR"/at-spi.sock "$BG_STATE_DIR/dbus.env"
     bg_systemd_run --quiet --collect --unit="$BG_UNIT" \
       --property=StandardOutput="file:$BG_STATE_DIR/sway.log" \
       --property=StandardError="file:$BG_STATE_DIR/sway.log" \
@@ -362,11 +447,11 @@ BOOT
     for (( i=0; i<40; i++ )); do
       wdisp=""
       for f in "$BG_RT_DIR"/wayland-*; do
-        [[ -e $f && $f != *.lock ]] && { wdisp=$(basename -- "$f"); break; }
+        [[ -S $f && $f != *.lock ]] && { wdisp=$(basename -- "$f"); break; }
       done
       ssock=""
       for f in "$BG_RT_DIR"/sway-ipc.*.sock; do
-        [[ -e $f ]] && { ssock="$f"; break; }
+        [[ -S $f ]] && { ssock="$f"; break; }
       done
       if [[ -n $wdisp && -n $ssock ]] && SWAYSOCK="$ssock" swaymsg -t get_outputs >/dev/null 2>&1; then
         start_ok=true
@@ -379,17 +464,20 @@ BOOT
   done
 
   if [[ $start_ok != true ]]; then
+    bg_stop_session_units
+    bg_cleanup_stale_session
     echo "oma-use bg: failed to start headless sway (see $BG_STATE_DIR/sway.log)" >&2
     exit 1
   fi
 
-  local wdisp="" ssock="" xdisp="" dbus_addr="" atspi_addr="" f
+  local wdisp="" ssock="" xdisp="" dbus_addr="" atspi_addr="" sway_pid="" f
   for f in "$BG_RT_DIR"/wayland-*; do
-    [[ -e $f && $f != *.lock ]] && { wdisp=$(basename -- "$f"); break; }
+    [[ -S $f && $f != *.lock ]] && { wdisp=$(basename -- "$f"); break; }
   done
   for f in "$BG_RT_DIR"/sway-ipc.*.sock; do
-    [[ -e $f ]] && { ssock="$f"; break; }
+    [[ -S $f ]] && { ssock="$f"; break; }
   done
+  sway_pid=$(bg_extract_sway_pid "$ssock" || true)
   [[ -r "$BG_STATE_DIR/dbus.env" ]] && { # shellcheck disable=SC1091
     source "$BG_STATE_DIR/dbus.env"; dbus_addr="${BG_DBUS:-}"; atspi_addr="${BG_ATSPI:-}"; }
 
@@ -430,7 +518,8 @@ BOOT
     sleep 0.1
   done
 
-  cat >"$BG_ENV_FILE" <<EOF
+  local env_tmp="${BG_ENV_FILE}.$$.tmp"
+  cat >"$env_tmp" <<EOF
 BG_RT_DIR=$(printf '%q' "$BG_RT_DIR")
 BG_WAYLAND_DISPLAY=$(printf '%q' "$wdisp")
 BG_SWAYSOCK=$(printf '%q' "$ssock")
@@ -438,21 +527,32 @@ BG_DISPLAY=$(printf '%q' "$xdisp")
 BG_DBUS_ADDRESS=$(printf '%q' "$dbus_addr")
 BG_ATSPI_ADDRESS=$(printf '%q' "$atspi_addr")
 BG_RENDERER=$(printf '%q' "$renderer")
+BG_PID=$(printf '%q' "$sway_pid")
+BG_STARTED_AT=$(printf '%q' "$(date +%s)")
 EOF
+  mv -f "$env_tmp" "$BG_ENV_FILE"
 
   # Keep one virtual pointer bound on the hidden display's own seat
   bg_systemd_run --quiet --collect --unit="$BG_POINTER_UNIT" \
     --setenv=XDG_RUNTIME_DIR="$BG_RT_DIR" \
     --setenv=WAYLAND_DISPLAY="$wdisp" \
     -- python3 "$POINTER_HELPER" keepalive
+  local pi
+  for (( pi=0; pi<15; pi++ )); do
+    bg_systemctl is-active --quiet "$BG_POINTER_UNIT" 2>/dev/null && break
+    sleep 0.1
+  done
 
   bg_write_status_file
   if [[ $json == true ]]; then cmd_status --json; else cmd_status; fi
 }
 
 cmd_stop() {
+  bg_acquire_lifecycle_lock
+  local recorded_pid
+  recorded_pid=$(bg_read_recorded_pid)
   bg_stop_session_units
-  rm -f "$BG_ENV_FILE" "$BG_REC_STATE" "$BG_REFS_FILE" "$BG_RT_DIR"/wayland-* "$BG_RT_DIR"/sway-ipc.*.sock "$BG_RT_DIR"/at-spi.sock 2>/dev/null || true
+  bg_cleanup_stale_session "$recorded_pid"
   if command -v fusermount3 >/dev/null 2>&1; then
     fusermount3 -uz "$BG_RT_DIR/doc" 2>/dev/null || true
     fusermount3 -uz "$BG_RT_DIR/gvfs" 2>/dev/null || true
@@ -1794,6 +1894,132 @@ PEEK
   esac
 }
 
+cmd_doctor() {
+  local json=false
+  while [[ $# -gt 0 ]]; do
+    case "$1" in
+      -j|--json) json=true; shift ;;
+      -h|--help) echo "Usage: oma-use bg doctor [--json]" >&2; exit 0 ;;
+      *) echo "Unknown option: $1" >&2; exit 1 ;;
+    esac
+  done
+
+  local up=false stale_env=false stale_pid=false pid_alive=false
+  local rec_pid="" sway_sock="" wayland_sock="" atspi_ok=false x11_ok=false unit_active=false ptr_active=false
+  local stale_socks_json='[]'
+  local bg_proto_json='{"reachable":false,"protocols":{}}'
+  local host_proto_json='{"reachable":false,"protocols":{}}'
+
+  if bg_is_up; then
+    up=true
+    # shellcheck disable=SC1090
+    source "$BG_ENV_FILE"
+    sway_sock="${BG_SWAYSOCK:-}"
+    if [[ -n ${BG_WAYLAND_DISPLAY:-} ]]; then
+      wayland_sock="${BG_WAYLAND_DISPLAY}"
+      [[ $wayland_sock != /* ]] && wayland_sock="$BG_RT_DIR/$wayland_sock"
+    fi
+    [[ -n ${BG_ATSPI_ADDRESS:-} && -S "$BG_RT_DIR/at-spi.sock" ]] && atspi_ok=true
+    [[ -n ${BG_DISPLAY:-} && -S "/tmp/.X11-unix/X${BG_DISPLAY#:}" ]] && x11_ok=true
+  elif [[ -e $BG_ENV_FILE ]]; then
+    stale_env=true
+  fi
+
+  rec_pid=$(bg_read_recorded_pid)
+  if [[ -n $rec_pid ]]; then
+    if kill -0 "$rec_pid" 2>/dev/null; then
+      pid_alive=true
+    elif [[ $up == false ]]; then
+      stale_pid=true
+    fi
+  fi
+
+  bg_systemctl is-active --quiet "$BG_UNIT" 2>/dev/null && unit_active=true
+  bg_systemctl is-active --quiet "$BG_POINTER_UNIT" 2>/dev/null && ptr_active=true
+
+  if [[ $up == false && -d $BG_RT_DIR ]]; then
+    local stale_list=() f
+    for f in "$BG_RT_DIR"/wayland-* "$BG_RT_DIR"/sway-ipc.*.sock "$BG_RT_DIR"/at-spi.sock; do
+      [[ -e $f || -L $f ]] && stale_list+=("$f")
+    done
+    if (( ${#stale_list[@]} > 0 )); then
+      stale_socks_json=$(printf '%s\n' "${stale_list[@]}" | jq -R . | jq -s .)
+    fi
+  fi
+
+  if [[ -n $wayland_sock && -S $wayland_sock ]] && command -v python3 >/dev/null 2>&1; then
+    bg_proto_json=$(python3 "$POINTER_HELPER" probe --socket "$wayland_sock" --json 2>/dev/null || echo '{"reachable":false,"protocols":{}}')
+  fi
+
+  local host_wd="${OMA_HOST_WAYLAND_DISPLAY:-${WAYLAND_DISPLAY:-}}"
+  local host_sock=""
+  if [[ -n $host_wd ]]; then
+    host_sock="$host_wd"
+    [[ $host_sock != /* ]] && host_sock="$BG_HOST_RT_DIR/$host_sock"
+    if [[ -S $host_sock ]] && command -v python3 >/dev/null 2>&1; then
+      host_proto_json=$(python3 "$POINTER_HELPER" probe --socket "$host_sock" --json 2>/dev/null || echo '{"reachable":false,"protocols":{}}')
+    fi
+  fi
+
+  if [[ $json == true ]]; then
+    jq -n \
+      --arg session "$BG_SESSION" \
+      --argjson up "$up" \
+      --arg runtimeDir "$BG_RT_DIR" \
+      --arg stateDir "$BG_STATE_DIR" \
+      --arg swaySocket "$sway_sock" \
+      --arg pid "${rec_pid:-}" \
+      --argjson pidAlive "$pid_alive" \
+      --argjson staleEnv "$stale_env" \
+      --argjson stalePid "$stale_pid" \
+      --argjson staleSockets "$stale_socks_json" \
+      --argjson unitActive "$unit_active" \
+      --argjson pointerActive "$ptr_active" \
+      --argjson atspiReady "$atspi_ok" \
+      --argjson xwaylandReady "$x11_ok" \
+      --argjson bgProtocols "$bg_proto_json" \
+      --argjson hostProtocols "$host_proto_json" \
+      '{
+        session: $session,
+        up: $up,
+        runtimeDir: $runtimeDir,
+        stateDir: $stateDir,
+        swaySocket: $swaySocket,
+        pid: (if $pid != "" then ($pid | tonumber) else null end),
+        pidAlive: $pidAlive,
+        staleEnv: $staleEnv,
+        stalePid: $stalePid,
+        staleSockets: $staleSockets,
+        unitActive: $unitActive,
+        pointerActive: $pointerActive,
+        atspiReady: $atspiReady,
+        xwaylandReady: $xwaylandReady,
+        bgProtocols: $bgProtocols,
+        hostProtocols: $hostProtocols
+      }'
+  else
+    printf 'session: %s  status: %s  pid: %s (alive=%s)\n' "$BG_SESSION" "$([[ $up == true ]] && echo UP || echo DOWN)" "${rec_pid:-none}" "$pid_alive"
+    printf 'units:   compositor=%s  pointer=%s  atspi=%s  xwayland=%s\n' "$unit_active" "$ptr_active" "$atspi_ok" "$x11_ok"
+    local n_stale
+    n_stale=$(jq 'length' <<<"$stale_socks_json")
+    if [[ $stale_env == true || $stale_pid == true || $n_stale -gt 0 ]]; then
+      printf 'stale:   env=%s  pid=%s  sockets=%s (run "oma-use bg stop" to clean)\n' "$stale_env" "$stale_pid" "$n_stale"
+    fi
+    if jq -e '.reachable == true' <<<"$host_proto_json" >/dev/null 2>&1; then
+      printf 'host protocols: ext_image_copy_capture_v1=%s  wp_security_context_v1=%s  zwlr_virtual_pointer_v1=%s\n' \
+        "$(jq -r '.protocols.ext_image_copy_capture_v1 // false' <<<"$host_proto_json")" \
+        "$(jq -r '.protocols.wp_security_context_v1 // false' <<<"$host_proto_json")" \
+        "$(jq -r '.protocols.zwlr_virtual_pointer_v1 // false' <<<"$host_proto_json")"
+    fi
+    if jq -e '.reachable == true' <<<"$bg_proto_json" >/dev/null 2>&1; then
+      printf 'bg protocols:   zwlr_virtual_pointer_v1=%s  zwp_virtual_keyboard_v1=%s  zwlr_screencopy_v1=%s\n' \
+        "$(jq -r '.protocols.zwlr_virtual_pointer_v1 // false' <<<"$bg_proto_json")" \
+        "$(jq -r '.protocols.zwp_virtual_keyboard_v1 // false' <<<"$bg_proto_json")" \
+        "$(jq -r '.protocols.zwlr_screencopy_v1 // false' <<<"$bg_proto_json")"
+    fi
+  fi
+}
+
 cmd_live_fingerprint() {
   local win cur ws
   win=$(hyprctl activewindow -j 2>/dev/null | jq -r '.address // ""' || true)
@@ -1813,6 +2039,7 @@ case "$sub" in
   stop)              cmd_stop "$@" ;;
   status)            cmd_status "$@" ;;
   sessions)          cmd_sessions "$@" ;;
+  doctor)            cmd_doctor "$@" ;;
   env)               cmd_env "$@" ;;
   run)               cmd_run "$@" ;;
   windows|ls)        cmd_windows "$@" ;;

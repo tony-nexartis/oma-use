@@ -791,4 +791,79 @@ env -u WAYLAND_DISPLAY -u DISPLAY \
   oma-use shot --out "$BG_X11_TEST/host-shot.png" >/dev/null
 assert_contains "shot.host_wayland_fallback" "$(cat "$BG_X11_LOG")" "grim WAYLAND_DISPLAY=wayland-host-7"
 
+echo "=== 11. Test oma-use bg lifecycle hardening, stale PID/socket cleanup & protocol diagnostics ==="
+BG_HARD_TEST="$TMP/bg-hard-test"
+BG_HARD_MOCK="$BG_HARD_TEST/mock"
+BG_HARD_HOST_RT="$BG_HARD_TEST/run"
+BG_HARD_STATE_BASE="$BG_HARD_TEST/state"
+BG_HARD_SESS_RT="$BG_HARD_HOST_RT/oma-use-bg-stale"
+BG_HARD_SESS_STATE="$BG_HARD_STATE_BASE/sessions/stale"
+mkdir -p "$BG_HARD_MOCK" "$BG_HARD_SESS_RT" "$BG_HARD_SESS_STATE"
+
+# Create dead/stale sockets and an env file pointing to a dead PID
+python3 - "$BG_HARD_SESS_RT/sway-ipc.1000.99999991.sock" "$BG_HARD_SESS_RT/wayland-0" "$BG_HARD_SESS_RT/at-spi.sock" <<'PY'
+import socket, sys
+for p in sys.argv[1:]:
+    s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    s.bind(p)
+    s.close()
+PY
+cat >"$BG_HARD_SESS_STATE/env" <<EOF
+BG_RT_DIR='$BG_HARD_SESS_RT'
+BG_WAYLAND_DISPLAY='wayland-0'
+BG_SWAYSOCK='$BG_HARD_SESS_RT/sway-ipc.1000.99999991.sock'
+BG_PID='99999991'
+BG_RENDERER='gles2'
+EOF
+cat >"$BG_HARD_SESS_STATE/dbus.env" <<'EOF'
+BG_DBUS='unix:path=/tmp/dead-dbus'
+EOF
+
+cat >"$BG_HARD_MOCK/swaymsg" <<'MOCK'
+#!/bin/bash
+exit 1
+MOCK
+cat >"$BG_HARD_MOCK/systemctl" <<'MOCK'
+#!/bin/bash
+exit 1
+MOCK
+chmod +x "$BG_HARD_MOCK/swaymsg" "$BG_HARD_MOCK/systemctl"
+
+# bg doctor detects stale env, stale PID, and stale sockets
+doc_stale=$(PATH="$BG_HARD_MOCK:$REPO_DIR/bin:$PATH" XDG_RUNTIME_DIR="$BG_HARD_HOST_RT" OMA_USE_BG_STATE_DIR="$BG_HARD_STATE_BASE" \
+  oma-use bg --session stale doctor --json)
+assert_eq "bg.doctor.stale.up" "$(jq -r '.up' <<<"$doc_stale")" "false"
+assert_eq "bg.doctor.stale.env" "$(jq -r '.staleEnv' <<<"$doc_stale")" "true"
+assert_eq "bg.doctor.stale.pid" "$(jq -r '.stalePid' <<<"$doc_stale")" "true"
+assert_eq "bg.doctor.stale.socks" "$(jq '.staleSockets | length' <<<"$doc_stale")" "3"
+
+# bg stop cleans up all stale state, sockets, and dbus.env deterministically
+PATH="$BG_HARD_MOCK:$REPO_DIR/bin:$PATH" XDG_RUNTIME_DIR="$BG_HARD_HOST_RT" OMA_USE_BG_STATE_DIR="$BG_HARD_STATE_BASE" \
+  oma-use bg --session stale stop >/dev/null
+[[ ! -e "$BG_HARD_SESS_STATE/env" ]] || { echo "FAIL: stale env not removed by bg stop" >&2; exit 1; }
+[[ ! -e "$BG_HARD_SESS_STATE/dbus.env" ]] || { echo "FAIL: stale dbus.env not removed by bg stop" >&2; exit 1; }
+[[ ! -d "$BG_HARD_SESS_RT" ]] || { echo "FAIL: stale runtime dir not removed by bg stop" >&2; exit 1; }
+(( ++PASS ))
+
+# Unrelated live PID recorded in stale env must NEVER be killed by bg stop (PID reuse safety)
+sleep 30 &
+SAFE_PID=$!
+mkdir -p "$BG_HARD_SESS_RT"
+cat >"$BG_HARD_SESS_STATE/env" <<EOF
+BG_RT_DIR='$BG_HARD_SESS_RT'
+BG_WAYLAND_DISPLAY='wayland-0'
+BG_SWAYSOCK='$BG_HARD_SESS_RT/sway-ipc.1000.${SAFE_PID}.sock'
+BG_PID='${SAFE_PID}'
+EOF
+PATH="$BG_HARD_MOCK:$REPO_DIR/bin:$PATH" XDG_RUNTIME_DIR="$BG_HARD_HOST_RT" OMA_USE_BG_STATE_DIR="$BG_HARD_STATE_BASE" \
+  oma-use bg --session stale stop >/dev/null
+kill -0 "$SAFE_PID" 2>/dev/null || { echo "FAIL: bg stop killed unrelated live PID $SAFE_PID!" >&2; exit 1; }
+kill "$SAFE_PID" 2>/dev/null || true
+wait "$SAFE_PID" 2>/dev/null || true
+(( ++PASS ))
+
+# oma-use doctor --json includes waylandProtocols object
+doc_proto=$(oma-use doctor --json)
+assert_eq "doctor.waylandProtocols.type" "$(jq -r '.waylandProtocols | type' <<<"$doc_proto")" "object"
+
 echo "ALL TESTS PASSED ($PASS assertions)"

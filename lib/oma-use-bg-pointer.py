@@ -7,6 +7,7 @@ and smooth drag using pure Python stdlib.
 """
 
 import argparse
+import json
 import os
 import select
 import signal
@@ -19,6 +20,15 @@ BTN_CODES = {
     "left": 0x110,    # BTN_LEFT
     "right": 0x111,   # BTN_RIGHT
     "middle": 0x112,  # BTN_MIDDLE
+}
+
+KEY_PROTOCOLS = {
+    "ext_image_copy_capture_v1": "ext_image_copy_capture_manager_v1",
+    "ext_foreign_toplevel_image_capture_source_v1": "ext_foreign_toplevel_image_capture_source_manager_v1",
+    "wp_security_context_v1": "wp_security_context_manager_v1",
+    "zwlr_virtual_pointer_v1": "zwlr_virtual_pointer_manager_v1",
+    "zwp_virtual_keyboard_v1": "zwp_virtual_keyboard_manager_v1",
+    "zwlr_screencopy_v1": "zwlr_screencopy_manager_v1",
 }
 
 
@@ -60,12 +70,10 @@ def wl_parse_globals(buf: bytes):
     return out
 
 
-def connect_virtual_pointer(sock_path: str):
-    s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-    s.connect(sock_path)
+def _fetch_registry_globals(s: socket.socket, timeout: float = 1.5) -> list[tuple[int, str, int]]:
     # wl_display(1)::get_registry(op=1)->2 + wl_display(1)::sync(op=0)->3
     s.sendall(wl_msg(1, 1, struct.pack("<I", 2)) + wl_msg(1, 0, struct.pack("<I", 3)))
-    s.settimeout(1.5)
+    s.settimeout(timeout)
     buf = b""
     done = False
     while not done:
@@ -84,8 +92,59 @@ def connect_virtual_pointer(sock_path: str):
             if oid == 3 and op == 0:
                 done = True
             pos += sz
+    return wl_parse_globals(buf)
 
-    mgr = next(((n, v) for n, i, v in wl_parse_globals(buf) if i == "zwlr_virtual_pointer_manager_v1"), None)
+
+def probe_wayland_globals(sock_path: str, timeout: float = 1.0) -> dict[str, int]:
+    """Connect to a Wayland compositor socket and return {interface: version}."""
+    s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    s.settimeout(timeout)
+    try:
+        s.connect(sock_path)
+        return {iface: ver for _name, iface, ver in _fetch_registry_globals(s, timeout=timeout)}
+    finally:
+        s.close()
+
+
+def probe_protocol_summary(sock_path: str | None, timeout: float = 1.0) -> dict:
+    protocols = {k: False for k in KEY_PROTOCOLS}
+    versions: dict[str, int] = {}
+    if not sock_path or not os.path.exists(sock_path):
+        return {
+            "socket": sock_path or "",
+            "reachable": False,
+            "protocols": protocols,
+            "versions": versions,
+        }
+    try:
+        globs = probe_wayland_globals(sock_path, timeout=timeout)
+    except OSError as exc:
+        return {
+            "socket": sock_path,
+            "reachable": False,
+            "error": str(exc),
+            "protocols": protocols,
+            "versions": versions,
+        }
+    for key, iface in KEY_PROTOCOLS.items():
+        if iface in globs:
+            protocols[key] = True
+            versions[key] = globs[iface]
+    return {
+        "socket": sock_path,
+        "reachable": True,
+        "globalCount": len(globs),
+        "protocols": protocols,
+        "versions": versions,
+    }
+
+
+def connect_virtual_pointer(sock_path: str):
+    s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    s.connect(sock_path)
+    globs = _fetch_registry_globals(s, timeout=1.5)
+
+    mgr = next(((n, v) for n, i, v in globs if i == "zwlr_virtual_pointer_manager_v1"), None)
     if not mgr:
         s.close()
         raise RuntimeError("compositor does not advertise zwlr_virtual_pointer_manager_v1")
@@ -160,6 +219,11 @@ def main():
 
     sub.add_parser("keepalive")
 
+    pp = sub.add_parser("probe")
+    pp.add_argument("--socket", default=None, help="Explicit Wayland socket path")
+    pp.add_argument("--timeout", type=float, default=1.0)
+    pp.add_argument("--json", action="store_true")
+
     pm = sub.add_parser("move")
     pm.add_argument("x", type=int)
     pm.add_argument("y", type=int)
@@ -192,6 +256,26 @@ def main():
     pd.add_argument("--button", choices=sorted(BTN_CODES.keys()), default="left")
 
     args = p.parse_args()
+    if args.cmd == "probe":
+        target_sock = args.socket
+        if not target_sock:
+            try:
+                target_sock = socket_path()
+            except RuntimeError:
+                target_sock = ""
+        res = probe_protocol_summary(target_sock, timeout=max(0.1, args.timeout))
+        if args.json:
+            print(json.dumps(res))
+        else:
+            status = "reachable" if res["reachable"] else "unreachable"
+            print(f"socket={res['socket'] or '(unset)'} status={status}")
+            for k, ok in res["protocols"].items():
+                ver = res["versions"].get(k)
+                mark = "[ok]" if ok else "[--]"
+                suffix = f" v{ver}" if ver else ""
+                print(f"  {mark} {k}{suffix}")
+        sys.exit(0 if res["reachable"] else 1)
+
     s, vp = connect_virtual_pointer(socket_path())
     # Wayland requires contiguous client object IDs (1..5 already allocated)
     next_id = 6

@@ -1412,14 +1412,36 @@ cmd_doctor() {
   local tools_json
   tools_json=$(printf '%s\n' "${rows[@]}" | jq -s '.')
 
+  local wl_proto_json='{"reachable":false,"protocols":{}}'
+  local wd="${WAYLAND_DISPLAY:-${OMA_HOST_WAYLAND_DISPLAY:-}}"
+  if [[ -n $wd ]] && command -v python3 >/dev/null 2>&1; then
+    local ptr_py=""
+    ptr_py=$(lib_file oma-use-bg-pointer.py 2>/dev/null || true)
+    if [[ -n $ptr_py ]]; then
+      local wsock="$wd"
+      if [[ $wsock != /* && -n ${XDG_RUNTIME_DIR:-} ]]; then
+        wsock="${XDG_RUNTIME_DIR%/}/$wsock"
+      fi
+      if [[ -S $wsock ]]; then
+        wl_proto_json=$(python3 "$ptr_py" probe --socket "$wsock" --json 2>/dev/null || echo '{"reachable":false,"protocols":{}}')
+      fi
+    fi
+  fi
+
   if [[ $json == true ]]; then
     jq -n --arg version "$OMA_USE_VERSION" --arg hyprland "$hypr_ver" --argjson lua "$lua_mode" \
-      --arg wayland "${WAYLAND_DISPLAY:-}" --argjson tools "$tools_json" \
-      '{version: $version, hyprland: $hyprland, hyprlandLua: $lua, waylandDisplay: $wayland, tools: $tools}'
+      --arg wayland "$wd" --argjson tools "$tools_json" --argjson wlProtocols "$wl_proto_json" \
+      '{version: $version, hyprland: $hyprland, hyprlandLua: $lua, waylandDisplay: $wayland, waylandProtocols: $wlProtocols, tools: $tools}'
   else
     printf 'oma-use %s\n' "$OMA_USE_VERSION"
     printf 'Hyprland: %s (lua_dispatch=%s)\n' "$hypr_ver" "$lua_mode"
-    printf 'Wayland:  %s\n' "${WAYLAND_DISPLAY:-(unset)}"
+    printf 'Wayland:  %s\n' "${wd:-(unset)}"
+    if jq -e '.reachable == true' <<<"$wl_proto_json" >/dev/null 2>&1; then
+      printf 'Protocols: ext_image_copy_capture_v1=%s  wp_security_context_v1=%s  zwlr_virtual_pointer_v1=%s\n' \
+        "$(jq -r '.protocols.ext_image_copy_capture_v1 // false' <<<"$wl_proto_json")" \
+        "$(jq -r '.protocols.wp_security_context_v1 // false' <<<"$wl_proto_json")" \
+        "$(jq -r '.protocols.zwlr_virtual_pointer_v1 // false' <<<"$wl_proto_json")"
+    fi
     jq -r '.[] | "  \(if .present then "[ok]" else "[--]" end) \(.name)\(if .present then "  " + .path else "" end)"' <<<"$tools_json"
   fi
 }
