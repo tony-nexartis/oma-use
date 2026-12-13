@@ -2165,7 +2165,7 @@ if declare -F oma_audit_init >/dev/null 2>&1; then
 fi
 
 case "$sub" in
-  status|sessions|env|run|windows|ls|focus|close|batch|split|swap|resize|float|fullscreen|layout|move|pmove|cursor-move|tree|a11y|read|text|wait|click|scroll|drag|type|key|clip|clipboard|shot|screenshot|live-fingerprint)
+  start|status|sessions|env|run|windows|ls|focus|close|batch|split|swap|resize|float|fullscreen|layout|move|pmove|cursor-move|tree|a11y|read|text|wait|click|scroll|drag|type|key|clip|clipboard|shot|screenshot|live-fingerprint)
     bg_require_privacy_clear "$@" ;;
 esac
 

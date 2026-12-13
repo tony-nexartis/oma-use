@@ -1048,6 +1048,8 @@ priv_bg_env=$(OMARCHY_MESH_SOCK="$PRIV_SOCK" oma-use bg env 2>&1)
 priv_bg_env_rc=$?
 priv_bg_sess=$(OMARCHY_MESH_SOCK="$PRIV_SOCK" oma-use bg sessions 2>&1)
 priv_bg_sess_rc=$?
+priv_bg_start=$(OMARCHY_MESH_SOCK="$PRIV_SOCK" oma-use bg start --json 2>&1)
+priv_bg_start_rc=$?
 set -e
 assert_eq "privacy.shot.blocked.rc" "$priv_shot_rc" "126"
 assert_contains "privacy.shot.blocked.msg" "$priv_shot_err" "blocked by active privacy shield"
@@ -1069,6 +1071,8 @@ assert_eq "privacy.bg.env.blocked.rc" "$priv_bg_env_rc" "126"
 assert_contains "privacy.bg.env.blocked.msg" "$priv_bg_env" "blocked by active privacy shield"
 assert_eq "privacy.bg.sessions.blocked.rc" "$priv_bg_sess_rc" "126"
 assert_contains "privacy.bg.sessions.blocked.msg" "$priv_bg_sess" "blocked by active privacy shield"
+assert_eq "privacy.bg.start.blocked.rc" "$priv_bg_start_rc" "126"
+assert_eq "privacy.bg.start.blocked.code" "$(jq -r '.code' <<<"$priv_bg_start")" "privacy_shield_active"
 
 # P0 regression: PATH spoofing (fake id + fake python3) MUST NOT bypass privacy shield!
 SPOOF_BIN="$TMP/spoof-bin"
