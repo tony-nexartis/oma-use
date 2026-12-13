@@ -1108,6 +1108,19 @@ fi
 priv_doc=$(OMARCHY_MESH_SOCK="$PRIV_SOCK" oma-use doctor --json)
 assert_eq "privacy.doctor.active" "$(jq -r '.privacyShield.shieldActive' <<<"$priv_doc")" "true"
 
+# doctor fails closed (shieldActive: true, reason: "unavailable") when privacy helper is missing or errors unexpectedly
+DOC_FAIL_TREE="$TMP/doc-failclosed"
+mkdir -p "$DOC_FAIL_TREE/bin" "$DOC_FAIL_TREE/lib"
+cp "$REPO_DIR/bin/oma-use" "$DOC_FAIL_TREE/bin/oma-use"
+cp "$REPO_DIR/lib/oma-use-hypr.sh" "$REPO_DIR/lib/oma-use-audit.sh" "$DOC_FAIL_TREE/lib/"
+doc_missing_priv=$(XDG_DATA_HOME="$TMP/empty-xdg-data" "$DOC_FAIL_TREE/bin/oma-use" doctor --json)
+assert_eq "privacy.doctor.missing.active" "$(jq -r '.privacyShield.shieldActive' <<<"$doc_missing_priv")" "true"
+assert_eq "privacy.doctor.missing.reason" "$(jq -r '.privacyShield.reason' <<<"$doc_missing_priv")" "unavailable"
+printf '#!/usr/bin/env python3\nimport sys\nprint("not-json")\nsys.exit(2)\n' >"$DOC_FAIL_TREE/lib/oma-use-privacy.py"
+doc_err_priv=$(XDG_DATA_HOME="$TMP/empty-xdg-data" "$DOC_FAIL_TREE/bin/oma-use" doctor --json)
+assert_eq "privacy.doctor.error.active" "$(jq -r '.privacyShield.shieldActive' <<<"$doc_err_priv")" "true"
+assert_eq "privacy.doctor.error.reason" "$(jq -r '.privacyShield.reason' <<<"$doc_err_priv")" "unavailable"
+
 # When shield becomes inactive, oma-use shot succeeds normally
 echo "0" >"$PRIV_FLAG"
 priv_ok_path=$(OMARCHY_MESH_SOCK="$PRIV_SOCK" oma-use shot --out "$TMP/priv-allowed.png")

@@ -1566,13 +1566,18 @@ cmd_doctor() {
     fi
   fi
 
-  local priv_json='{"shieldActive":false,"reason":"clear"}'
+  local priv_json='{"shieldActive":true,"reason":"unavailable"}'
   local priv_py="" priv_py_bin="/usr/bin/python3"
   [[ -x $priv_py_bin ]] || priv_py_bin=$(command -v python3 2>/dev/null || true)
   priv_py=$(lib_file oma-use-privacy.py 2>/dev/null || true)
   if [[ -n $priv_py && -n $priv_py_bin ]]; then
-    priv_json=$("$priv_py_bin" "$priv_py" status --json 2>/dev/null || true)
-    [[ -n $priv_json ]] || priv_json='{"shieldActive":false,"reason":"unavailable"}'
+    local raw_priv="" priv_rc=0
+    raw_priv=$("$priv_py_bin" "$priv_py" status --json 2>/dev/null) || priv_rc=$?
+    if [[ ( $priv_rc -eq 0 || $priv_rc -eq 126 ) && -n $raw_priv ]] && jq -e 'type == "object" and (.shieldActive | type) == "boolean"' <<<"$raw_priv" >/dev/null 2>&1; then
+      priv_json="$raw_priv"
+    else
+      priv_json='{"shieldActive":true,"reason":"unavailable"}'
+    fi
   fi
 
   if [[ $json == true ]]; then
@@ -1590,7 +1595,7 @@ cmd_doctor() {
         "$(jq -r '.protocols.zwlr_virtual_pointer_v1 // false' <<<"$wl_proto_json")"
     fi
     printf 'Privacy:  shield_active=%s (reason=%s)\n' \
-      "$(jq -r '.shieldActive // false' <<<"$priv_json")" \
+      "$(jq -r 'if .shieldActive == false then false else true end' <<<"$priv_json")" \
       "$(jq -r '.reason // "unknown"' <<<"$priv_json")"
     jq -r '.[] | "  \(if .present then "[ok]" else "[--]" end) \(.name)\(if .present then "  " + .path else "" end)"' <<<"$tools_json"
   fi
