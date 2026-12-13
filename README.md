@@ -104,7 +104,7 @@ oma-use shot --window 0x55a1... --scale 1280   # raw hex address still works ide
 oma-use shot --window "Notes" --peek           # opt-in brief switch -> capture -> restore if hidden & offscreen unavailable
 ```
 
-### 1-Frame Atomic Tiling (`batch`, `window`, `workspace`)
+### 1-Frame Atomic Tiling & Layouts (`batch`, `window`, `workspace`, `layout`)
 Dual-compatible with **Hyprland 0.57+ Lua (`hl.dsp.*`)** and **legacy `hyprctl dispatch`** syntax:
 
 ```bash
@@ -115,12 +115,13 @@ oma-use batch \
   "move l 0x55a3..." \
   "resize 120 0 0x55a1..."
 
-# Single-window & workspace control
+# Single-window, workspace & layout control
 oma-use window focus|split|move|swap|resize|float|fullscreen|close ...
 oma-use workspace list|focus|layout|move-monitor ...
+oma-use layout save|restore|list|show|auto [on|off|status]
 ```
 
-### Persistent Recording, Launch & Live Discovery (`record`, `launch`, `key`, `type`, `find`, `doctor`)
+### Persistent Recording, Launch, Input & Live Discovery (`record`, `launch`, `key`, `type`, `cursor`, `clip`, `find`, `doctor`, `audit`, `version`)
 ```bash
 # Persistent screen recording via systemd-run --user (survives across agent tool turns)
 oma-use record start && oma-use record stop --json
@@ -128,17 +129,21 @@ oma-use record start && oma-use record stop --json
 # Launch app/URL/TUI and block until its Hyprland window maps, returning its address
 oma-use launch --url https://omarchy.org --wait --json
 
-# Native Wayland input (zero root / zero ydotool — virtual pointer + send_key_state)
+# Native Wayland input & clipboard (zero root / zero ydotool — virtual pointer + send_key_state)
 oma-use click 640 400                         # --button right|middle, --double
 oma-use scroll 3 640 400                      # +down / -up
 oma-use drag 200 300 700 300 --steps 12
 oma-use key ctrl+r --window 0x55a1...
 oma-use type --window 0x55a1... "hello"
+oma-use cursor [pos|move X Y]                 # read or move cursor coordinates
+oma-use clip <get|set> [text]                 # Wayland clipboard helper (wl-paste / wl-copy)
 oma-use shot --grid 200 --out /tmp/live-grid.png
 
-# Live discovery over installed `omarchy commands --json` + default Hyprland Lua bindings
+# Live discovery over installed `omarchy commands --json` + Hyprland Lua bindings, diagnostics & audit
 oma-use find screenrecord
-oma-use doctor
+oma-use doctor [--json]
+oma-use audit [--tail N] [--json]
+oma-use version [--json]
 ```
 
 ## Upstream Compatibility

@@ -34,7 +34,9 @@ assert_contains() {
 echo "=== 1. Syntax check (bash -n & py_compile) ==="
 bash -n "$REPO_DIR"/bin/oma-use "$REPO_DIR"/bin/oma-use-bg "$REPO_DIR"/bin/omarchy-hyprland-window-* \
   "$REPO_DIR"/lib/oma-use-hypr.sh "$REPO_DIR"/lib/oma-use-audit.sh "$REPO_DIR"/install.sh "$REPO_DIR"/uninstall.sh "$REPO_DIR"/test/run.sh
-python3 -c 'import ast, sys; ast.parse(open(sys.argv[1]).read())' "$REPO_DIR"/lib/oma-use-bg-pointer.py
+python3 -c 'import ast, sys; [ast.parse(open(p).read()) for p in sys.argv[1:]]' \
+  "$REPO_DIR"/lib/oma-use-bg-pointer.py "$REPO_DIR"/lib/oma-use-a11y.py "$REPO_DIR"/lib/oma-use-layout.py "$REPO_DIR"/test/test_*.py
+jq empty "$REPO_DIR"/plugin/0xkaitou.oma-use/*.json "$REPO_DIR"/plugin/0xkaitou.oma-use/i18n/*.json
 (( ++PASS ))
 
 echo "=== 2. Build mock Wayland/Hyprland/Omarchy toolchain ==="
