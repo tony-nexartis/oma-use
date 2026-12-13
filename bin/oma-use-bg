@@ -64,26 +64,41 @@ for candidate in \
 done
 
 bg_require_privacy_clear() {
-  local uid lock_dir default_sock has_signal=false
-  uid=$(id -u)
-  lock_dir="/run/user/${uid}/omarchy/privacy-shield.d"
-  default_sock="/run/user/${uid}/omarchy/mesh.sock"
-  if [[ -d $lock_dir ]] && compgen -G "$lock_dir/*.lock" >/dev/null 2>&1; then
+  local omarchy_dir="/run/user/${UID}/omarchy"
+  local lock_dir="${omarchy_dir}/privacy-shield.d"
+  local default_sock="${omarchy_dir}/mesh.sock"
+  local has_signal=false
+  if [[ -e $omarchy_dir || -L $omarchy_dir || -e $lock_dir || -L $lock_dir || -e $default_sock || -L $default_sock || -n ${OMARCHY_MESH_SOCK:-} ]]; then
     has_signal=true
-  elif [[ -e $lock_dir && ! -r $lock_dir ]]; then
-    has_signal=true
-  elif [[ -e $default_sock || -L $default_sock ]]; then
-    has_signal=true
-  elif [[ -n ${OMARCHY_MESH_SOCK:-} && ( -e $OMARCHY_MESH_SOCK || -L $OMARCHY_MESH_SOCK ) ]]; then
+  elif (shopt -s dotglob nullglob; f=("$lock_dir"/*.lock); (( ${#f[@]} > 0 ))); then
     has_signal=true
   fi
   [[ $has_signal == true ]] || return 0
 
-  if [[ -z $PRIVACY_HELPER ]] || ! command -v python3 >/dev/null 2>&1; then
-    echo "oma-use bg: blocked by active privacy shield check (privacy helper unavailable)" >&2
+  local want_json=false a
+  for a in "$@"; do
+    [[ $a == "--" ]] && break
+    if [[ $a == "-j" || $a == "--json" ]]; then
+      want_json=true
+      break
+    fi
+  done
+
+  local py_bin="/usr/bin/python3"
+  [[ -x $py_bin ]] || py_bin=$(command -v python3 2>/dev/null || true)
+  if [[ -z $PRIVACY_HELPER || -z $py_bin ]]; then
+    if [[ $want_json == true ]]; then
+      printf '{"ok":false,"code":"privacy_shield_active","exitCode":126,"error":"oma-use bg: blocked by active privacy shield check (privacy helper unavailable)"}\n' >&2
+    else
+      echo "oma-use bg: blocked by active privacy shield check (privacy helper unavailable)" >&2
+    fi
     exit 126
   fi
-  python3 "$PRIVACY_HELPER" check || exit 126
+  if [[ $want_json == true ]]; then
+    "$py_bin" "$PRIVACY_HELPER" check --json >/dev/null || exit 126
+  else
+    "$py_bin" "$PRIVACY_HELPER" check || exit 126
+  fi
 }
 
 # Optional --session <name> / -S <name> (anywhere before `--`) or OMA_USE_BG_SESSION
@@ -642,6 +657,7 @@ bg_windows_json() {
 }
 
 cmd_status() {
+  [[ ${1:-} == "-h" || ${1:-} == "--help" ]] && { echo "Usage: oma-use bg status [--json]" >&2; exit 0; }
   local json=false
   [[ ${1:-} == "-j" || ${1:-} == "--json" ]] && json=true
   if ! bg_is_up; then
@@ -679,6 +695,7 @@ cmd_status() {
 }
 
 cmd_env() {
+  [[ ${1:-} == "-h" || ${1:-} == "--help" ]] && { echo "Usage: oma-use bg env" >&2; exit 0; }
   load_bg_env
   local host_dbus="${OMA_USE_BG_HOST_DBUS:-}"
   if [[ -z $host_dbus && -n ${DBUS_SESSION_BUS_ADDRESS:-} && ${DBUS_SESSION_BUS_ADDRESS} != "${BG_DBUS_ADDRESS:-}" ]]; then
@@ -701,6 +718,7 @@ cmd_env() {
 }
 
 cmd_windows() {
+  [[ ${1:-} == "-h" || ${1:-} == "--help" ]] && { echo "Usage: oma-use bg windows [--json]" >&2; exit 0; }
   load_bg_env
   local json=false
   [[ ${1:-} == "-j" || ${1:-} == "--json" ]] && json=true
@@ -1135,6 +1153,7 @@ resolve_bg_con_id() {
 }
 
 cmd_focus() {
+  [[ ${1:-} == "-h" || ${1:-} == "--help" ]] && { echo "Usage: oma-use bg focus <id|query>" >&2; exit 0; }
   load_bg_env
   [[ -n ${1:-} ]] || { echo "Usage: oma-use bg focus <id|query>" >&2; exit 1; }
   local cid
@@ -1143,6 +1162,7 @@ cmd_focus() {
 }
 
 cmd_close() {
+  [[ ${1:-} == "-h" || ${1:-} == "--help" ]] && { echo "Usage: oma-use bg close [id|query]" >&2; exit 0; }
   load_bg_env
   if [[ -n ${1:-} ]]; then
     local cid
@@ -1156,6 +1176,7 @@ cmd_close() {
 }
 
 cmd_clean() {
+  [[ ${1:-} == "-h" || ${1:-} == "--help" ]] && { echo "Usage: oma-use bg clean" >&2; exit 0; }
   load_bg_env
   local json=false
   [[ ${1:-} == "-j" || ${1:-} == "--json" ]] && json=true
@@ -1318,6 +1339,7 @@ bg_sway_exec() {
 }
 
 cmd_batch() {
+  [[ ${1:-} == "-h" || ${1:-} == "--help" ]] && { echo "Usage: oma-use bg batch <op>..." >&2; exit 0; }
   load_bg_env
   (( $# > 0 )) || { echo "Usage: oma-use bg batch <op>..." >&2; exit 1; }
   local joined="" frag op
@@ -1331,9 +1353,10 @@ cmd_batch() {
 }
 
 cmd_single_op() {
-  load_bg_env
   local op_name="$1"
   shift
+  [[ ${1:-} == "-h" || ${1:-} == "--help" ]] && { echo "Usage: oma-use bg $op_name [args...]" >&2; exit 0; }
+  load_bg_env
   local frag
   frag=$(bg_compile_op "$op_name $*") || exit 1
   [[ -n $frag ]] || exit 0
@@ -1341,6 +1364,7 @@ cmd_single_op() {
 }
 
 cmd_move() {
+  [[ ${1:-} == "-h" || ${1:-} == "--help" ]] && { echo "Usage: oma-use bg move <x> <y>" >&2; exit 0; }
   load_bg_env
   local x="${1:-}" y="${2:-}"
   [[ $x =~ ^[0-9]+$ && $y =~ ^[0-9]+$ ]] || { echo "Usage: oma-use bg move <x> <y>" >&2; exit 1; }
@@ -1441,6 +1465,7 @@ cmd_click() {
 }
 
 cmd_scroll() {
+  [[ ${1:-} == "-h" || ${1:-} == "--help" ]] && { echo "Usage: oma-use bg scroll <notches> [x y]" >&2; exit 0; }
   load_bg_env
   local notches="${1:-}" x="${2:-}" y="${3:-}"
   [[ $notches =~ ^[+-]?[0-9]+$ ]] || { echo "Usage: oma-use bg scroll <notches> [x y]" >&2; exit 1; }
@@ -1453,6 +1478,7 @@ cmd_scroll() {
 }
 
 cmd_drag() {
+  [[ ${1:-} == "-h" || ${1:-} == "--help" ]] && { echo "Usage: oma-use bg drag <x1> <y1> <x2> <y2> [--steps 12] [--button left]" >&2; exit 0; }
   load_bg_env
   local x1="" y1="" x2="" y2="" steps=12 button="left"
   while [[ $# -gt 0 ]]; do
@@ -1562,6 +1588,7 @@ cmd_key() {
 }
 
 cmd_clip() {
+  [[ ${1:-} == "-h" || ${1:-} == "--help" ]] && { echo "Usage: oma-use bg clip <get | set [text]>" >&2; exit 0; }
   load_bg_env
   local sub="${1:-get}"
   case "$sub" in
@@ -1659,7 +1686,7 @@ cmd_record() {
   shift || true
   case "$sub" in
     start)
-      bg_require_privacy_clear
+      bg_require_privacy_clear "$@"
       load_bg_env
       local out="" json=false
       while [[ $# -gt 0 ]]; do
@@ -1736,6 +1763,7 @@ cmd_record() {
 }
 
 cmd_sessions() {
+  [[ ${1:-} == "-h" || ${1:-} == "--help" ]] && { echo "Usage: oma-use bg sessions [--json]" >&2; exit 0; }
   local json=false
   [[ ${1:-} == "-j" || ${1:-} == "--json" ]] && json=true
   local rows=() name envf
@@ -1916,7 +1944,7 @@ cmd_peek() {
   shift || true
   case "$sub" in
     start)
-      bg_require_privacy_clear
+      bg_require_privacy_clear "$@"
       if [[ ${OMA_USE_NO_LIVE_LAUNCH:-0} == "1" && ${OMA_ALLOW_LIVE_DISPLAY:-0} != "1" ]]; then
         echo "oma-use bg peek: blocked while OMA_USE_NO_LIVE_LAUNCH=1 (peek opens a live desktop window; use 'oma-use bg shot' for headless inspection, or set OMA_ALLOW_LIVE_DISPLAY=1 when explicitly requested)." >&2
         exit 126
@@ -2119,6 +2147,7 @@ cmd_doctor() {
 }
 
 cmd_live_fingerprint() {
+  [[ ${1:-} == "-h" || ${1:-} == "--help" ]] && { echo "Usage: oma-use bg live-fingerprint" >&2; exit 0; }
   local win cur ws
   win=$(hyprctl activewindow -j 2>/dev/null | jq -r '.address // ""' || true)
   cur=$(hyprctl cursorpos -j 2>/dev/null | jq -r '"\(.x),\(.y)"' || true)
@@ -2135,12 +2164,10 @@ if declare -F oma_audit_init >/dev/null 2>&1; then
   oma_audit_init "oma-use-bg" "$sub" "$BG_SESSION"
 fi
 
-if [[ ${1:-} != "-h" && ${1:-} != "--help" ]]; then
-  case "$sub" in
-    run|windows|ls|focus|close|batch|split|swap|resize|float|fullscreen|layout|move|pmove|cursor-move|tree|a11y|read|text|wait|click|scroll|drag|type|key|clip|clipboard|shot|screenshot|live-fingerprint)
-      bg_require_privacy_clear ;;
-  esac
-fi
+case "$sub" in
+  status|sessions|env|run|windows|ls|focus|close|batch|split|swap|resize|float|fullscreen|layout|move|pmove|cursor-move|tree|a11y|read|text|wait|click|scroll|drag|type|key|clip|clipboard|shot|screenshot|live-fingerprint)
+    bg_require_privacy_clear "$@" ;;
+esac
 
 case "$sub" in
   -h|--help|help)    usage; exit 0 ;;

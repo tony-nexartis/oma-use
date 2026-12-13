@@ -81,28 +81,43 @@ run_helper() {
 }
 
 oma_require_privacy_clear() {
-  local uid lock_dir default_sock has_signal=false
-  uid=$(id -u)
-  lock_dir="/run/user/${uid}/omarchy/privacy-shield.d"
-  default_sock="/run/user/${uid}/omarchy/mesh.sock"
-  if [[ -d $lock_dir ]] && compgen -G "$lock_dir/*.lock" >/dev/null 2>&1; then
+  local omarchy_dir="/run/user/${UID}/omarchy"
+  local lock_dir="${omarchy_dir}/privacy-shield.d"
+  local default_sock="${omarchy_dir}/mesh.sock"
+  local has_signal=false
+  if [[ -e $omarchy_dir || -L $omarchy_dir || -e $lock_dir || -L $lock_dir || -e $default_sock || -L $default_sock || -n ${OMARCHY_MESH_SOCK:-} ]]; then
     has_signal=true
-  elif [[ -e $lock_dir && ! -r $lock_dir ]]; then
-    has_signal=true
-  elif [[ -e $default_sock || -L $default_sock ]]; then
-    has_signal=true
-  elif [[ -n ${OMARCHY_MESH_SOCK:-} && ( -e $OMARCHY_MESH_SOCK || -L $OMARCHY_MESH_SOCK ) ]]; then
+  elif (shopt -s dotglob nullglob; f=("$lock_dir"/*.lock); (( ${#f[@]} > 0 ))); then
     has_signal=true
   fi
   [[ $has_signal == true ]] || return 0
 
+  local want_json=false a
+  for a in "$@"; do
+    [[ $a == "--" ]] && break
+    if [[ $a == "-j" || $a == "--json" ]]; then
+      want_json=true
+      break
+    fi
+  done
+
+  local py_bin="/usr/bin/python3"
+  [[ -x $py_bin ]] || py_bin=$(command -v python3 2>/dev/null || true)
   local priv_py=""
   priv_py=$(lib_file oma-use-privacy.py 2>/dev/null || true)
-  if [[ -z $priv_py ]] || ! command -v python3 >/dev/null 2>&1; then
-    echo "oma-use: blocked by active privacy shield check (privacy helper unavailable)" >&2
+  if [[ -z $priv_py || -z $py_bin ]]; then
+    if [[ $want_json == true ]]; then
+      printf '{"ok":false,"code":"privacy_shield_active","exitCode":126,"error":"oma-use: blocked by active privacy shield check (privacy helper unavailable)"}\n' >&2
+    else
+      echo "oma-use: blocked by active privacy shield check (privacy helper unavailable)" >&2
+    fi
     exit 126
   fi
-  python3 "$priv_py" check || exit 126
+  if [[ $want_json == true ]]; then
+    "$py_bin" "$priv_py" check --json >/dev/null || exit 126
+  else
+    "$py_bin" "$priv_py" check || exit 126
+  fi
 }
 
 usage() {
@@ -882,7 +897,7 @@ EOF
       fi ;;
 
     start)
-      oma_require_privacy_clear
+      oma_require_privacy_clear "$@"
       local monitor="" out="" audio=false mic=false json=false
       while [[ $# -gt 0 ]]; do
         case "$1" in
@@ -1552,10 +1567,11 @@ cmd_doctor() {
   fi
 
   local priv_json='{"shieldActive":false,"reason":"clear"}'
-  local priv_py=""
+  local priv_py="" priv_py_bin="/usr/bin/python3"
+  [[ -x $priv_py_bin ]] || priv_py_bin=$(command -v python3 2>/dev/null || true)
   priv_py=$(lib_file oma-use-privacy.py 2>/dev/null || true)
-  if [[ -n $priv_py ]] && command -v python3 >/dev/null 2>&1; then
-    priv_json=$(python3 "$priv_py" status --json 2>/dev/null || true)
+  if [[ -n $priv_py && -n $priv_py_bin ]]; then
+    priv_json=$("$priv_py_bin" "$priv_py" status --json 2>/dev/null || true)
     [[ -n $priv_json ]] || priv_json='{"shieldActive":false,"reason":"unavailable"}'
   fi
 
@@ -1652,12 +1668,10 @@ if [[ $sub != "bg" && $sub != "audit" ]] && declare -F oma_audit_init >/dev/null
   oma_audit_init "oma-use" "$sub" "live"
 fi
 
-if [[ ${1:-} != "-h" && ${1:-} != "--help" ]]; then
-  case "$sub" in
-    state|windows|ls|batch|window|win|workspace|ws|shot|screenshot|launch|open|click|scroll|drag|key|type|cursor|clip|clipboard)
-      oma_require_privacy_clear ;;
-  esac
-fi
+case "$sub" in
+  state|windows|ls|batch|window|win|workspace|ws|layout|shot|screenshot|launch|open|click|scroll|drag|key|type|cursor|clip|clipboard)
+    oma_require_privacy_clear "$@" ;;
+esac
 
 case "$sub" in
   -h|--help|help)  usage; exit 0 ;;

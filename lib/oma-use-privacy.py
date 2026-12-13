@@ -22,6 +22,7 @@ import os
 import socket
 import stat
 import sys
+import time
 from pathlib import Path
 
 EXIT_ALLOWED = 0
@@ -58,11 +59,34 @@ def check_lock_dir(lock_dir: Path) -> dict:
     errors: list[str] = []
 
     try:
+        dir_st = os.lstat(str(lock_dir))
+    except FileNotFoundError:
+        return {"active": False, "activeLocks": [], "staleLocks": [], "errors": []}
+    except OSError as exc:
+        # Lock directory or parent exists but cannot be inspected (e.g. 0000 dir / non-dir parent) -> fail closed
+        return {
+            "active": True,
+            "reason": "lock_dir_unreadable",
+            "activeLocks": [],
+            "staleLocks": [],
+            "errors": [str(exc)],
+        }
+
+    if not stat.S_ISDIR(dir_st.st_mode):
+        return {
+            "active": True,
+            "reason": "lock_dir_invalid",
+            "activeLocks": [],
+            "staleLocks": [],
+            "errors": [f"{lock_dir} is not a real directory"],
+        }
+
+    try:
         entries = sorted(lock_dir.iterdir(), key=lambda p: p.name)
     except FileNotFoundError:
         return {"active": False, "activeLocks": [], "staleLocks": [], "errors": []}
     except OSError as exc:
-        # Lock directory exists but cannot be inspected -> fail closed
+        # Lock directory exists but cannot be listed -> fail closed
         return {
             "active": True,
             "reason": "lock_dir_unreadable",
@@ -126,7 +150,11 @@ def check_lock_dir(lock_dir: Path) -> dict:
     return res
 
 
-def query_mesh_socket(sock_path: Path, timeout: float = DEFAULT_RPC_TIMEOUT) -> dict:
+def query_mesh_socket(
+    sock_path: Path,
+    timeout: float = DEFAULT_RPC_TIMEOUT,
+    strict_hardcoded: bool = False,
+) -> dict:
     try:
         st = os.lstat(str(sock_path))
     except FileNotFoundError:
@@ -135,11 +163,21 @@ def query_mesh_socket(sock_path: Path, timeout: float = DEFAULT_RPC_TIMEOUT) -> 
         return {"present": True, "active": True, "reason": "mesh_stat_error", "error": str(exc)}
 
     if not stat.S_ISSOCK(st.st_mode):
+        if strict_hardcoded:
+            return {"present": True, "active": True, "reason": "mesh_not_a_socket"}
         return {"present": True, "active": False, "reason": "not_a_socket"}
 
     uid = os.getuid()
     mode = stat.S_IMODE(st.st_mode)
     if st.st_uid != uid or mode != 0o600:
+        if strict_hardcoded:
+            return {
+                "present": True,
+                "active": True,
+                "reason": "mesh_untrusted_permissions",
+                "uid": st.st_uid,
+                "mode": oct(mode),
+            }
         return {
             "present": True,
             "active": False,
@@ -148,10 +186,19 @@ def query_mesh_socket(sock_path: Path, timeout: float = DEFAULT_RPC_TIMEOUT) -> 
             "mode": oct(mode),
         }
 
+    deadline = time.monotonic() + max(0.05, float(timeout))
     s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-    s.settimeout(max(0.05, float(timeout)))
     try:
+        rem = deadline - time.monotonic()
+        if rem <= 0:
+            raise TimeoutError("timed out before connect")
+        s.settimeout(max(0.001, rem))
         s.connect(str(sock_path))
+
+        rem = deadline - time.monotonic()
+        if rem <= 0:
+            raise TimeoutError("timed out before send")
+        s.settimeout(max(0.001, rem))
         s.sendall(RPC_REQUEST)
         try:
             s.shutdown(socket.SHUT_WR)
@@ -160,7 +207,11 @@ def query_mesh_socket(sock_path: Path, timeout: float = DEFAULT_RPC_TIMEOUT) -> 
 
         chunks = bytearray()
         while len(chunks) < MAX_RPC_BYTES:
-            data = s.recv(4096)
+            rem = deadline - time.monotonic()
+            if rem <= 0:
+                raise TimeoutError("timed out reading privacy.status response")
+            s.settimeout(max(0.001, rem))
+            data = s.recv(min(4096, MAX_RPC_BYTES - len(chunks)))
             if not data:
                 break
             chunks.extend(data)
@@ -213,8 +264,10 @@ def check_privacy_shield(
     lock_dir: Path | str | None = None,
     mesh_socks: list[Path | str] | None = None,
     timeout: float = DEFAULT_RPC_TIMEOUT,
+    hardcoded_uid_sock: Path | str | None = None,
 ) -> dict:
     ldir = Path(lock_dir) if lock_dir is not None else default_lock_dir()
+    uid_sock = Path(hardcoded_uid_sock) if hardcoded_uid_sock is not None else Path(f"/run/user/{os.getuid()}/omarchy/mesh.sock")
     socks = [Path(p) for p in mesh_socks] if mesh_socks is not None else default_mesh_sockets()
 
     lock_res = check_lock_dir(ldir)
@@ -230,7 +283,7 @@ def check_privacy_shield(
 
     mesh_results = []
     for sp in socks:
-        mres = query_mesh_socket(sp, timeout=timeout)
+        mres = query_mesh_socket(sp, timeout=timeout, strict_hardcoded=(sp == uid_sock))
         mesh_results.append({"socket": str(sp), **mres})
         if mres["active"]:
             return {

@@ -295,6 +295,119 @@ class TestPrivacyShield(unittest.TestCase):
             self.assertEqual(p2.returncode, 0, p2.stderr)
             self.assertFalse(json.loads(p2.stdout)["shieldActive"])
 
+    def test_hidden_dotfile_lock_and_invalid_lock_dir_fail_closed(self):
+        with tempfile.TemporaryDirectory() as td:
+            # 1) Hidden dotfile .shield.lock held with live flock -> MUST fail closed
+            lock_dir = Path(td) / "privacy-shield.d"
+            lock_dir.mkdir(mode=0o700)
+            dot_lock = lock_dir / ".shield.lock"
+            holder_code = (
+                "import fcntl, sys, time\n"
+                "f = open(sys.argv[1], 'w')\n"
+                "fcntl.flock(f.fileno(), fcntl.LOCK_EX)\n"
+                "print('LOCKED', flush=True)\n"
+                "time.sleep(30)\n"
+            )
+            proc = subprocess.Popen(
+                [sys.executable, "-c", holder_code, str(dot_lock)],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+            )
+            try:
+                assert proc.stdout is not None
+                self.assertEqual(proc.stdout.readline().strip(), "LOCKED")
+                res = priv.check_privacy_shield(lock_dir=lock_dir, mesh_socks=[])
+                self.assertTrue(res["shieldActive"])
+                self.assertEqual(res["reason"], "live_flock")
+                self.assertEqual(res["activeLocks"], [".shield.lock"])
+            finally:
+                if proc.poll() is None:
+                    proc.kill()
+                    proc.wait(timeout=5)
+                if proc.stdout is not None:
+                    proc.stdout.close()
+                if proc.stderr is not None:
+                    proc.stderr.close()
+
+            # 2) Regular file or symlink in place of lock_dir -> fail closed
+            fake_dir_file = Path(td) / "not-a-dir"
+            fake_dir_file.write_text("spoof\n")
+            res_file = priv.check_privacy_shield(lock_dir=fake_dir_file, mesh_socks=[])
+            self.assertTrue(res_file["shieldActive"])
+            self.assertEqual(res_file["reason"], "lock_dir_invalid")
+
+            sym_dir = Path(td) / "sym-dir"
+            sym_dir.symlink_to(lock_dir)
+            res_sym = priv.check_privacy_shield(lock_dir=sym_dir, mesh_socks=[])
+            self.assertTrue(res_sym["shieldActive"])
+            self.assertEqual(res_sym["reason"], "lock_dir_invalid")
+
+    def test_hardcoded_uid_sock_tampered_regular_file_or_symlink_fails_closed(self):
+        with tempfile.TemporaryDirectory() as td:
+            lock_dir = Path(td) / "privacy-shield.d"
+            lock_dir.mkdir(mode=0o700)
+
+            # Regular file at hardcoded uid_sock path -> fail closed
+            reg = Path(td) / "mesh.sock"
+            reg.write_text("not a socket\n")
+            os.chmod(reg, 0o600)
+            res_reg = priv.check_privacy_shield(
+                lock_dir=lock_dir,
+                mesh_socks=[reg],
+                hardcoded_uid_sock=reg,
+            )
+            self.assertTrue(res_reg["shieldActive"])
+            self.assertEqual(res_reg["reason"], "mesh_not_a_socket")
+
+            # Symlink at hardcoded uid_sock path -> fail closed
+            sym = Path(td) / "mesh-sym.sock"
+            sym.symlink_to(reg)
+            res_sym = priv.check_privacy_shield(
+                lock_dir=lock_dir,
+                mesh_socks=[sym],
+                hardcoded_uid_sock=sym,
+            )
+            self.assertTrue(res_sym["shieldActive"])
+            self.assertEqual(res_sym["reason"], "mesh_not_a_socket")
+
+    def test_trickle_mesh_server_hits_cumulative_deadline(self):
+        with tempfile.TemporaryDirectory() as td:
+            lock_dir = Path(td) / "privacy-shield.d"
+            lock_dir.mkdir(mode=0o700)
+            sock_path = Path(td) / "mesh-trickle.sock"
+            srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            srv.bind(str(sock_path))
+            os.chmod(sock_path, 0o600)
+            srv.listen(2)
+
+            def trickle():
+                try:
+                    srv.settimeout(2.0)
+                    conn, _ = srv.accept()
+                    with conn:
+                        _ = conn.recv(4096)
+                        for _ in range(30):
+                            try:
+                                conn.sendall(b" ")
+                            except OSError:
+                                break
+                            time.sleep(0.04)
+                except OSError:
+                    pass
+                finally:
+                    srv.close()
+
+            t = threading.Thread(target=trickle, daemon=True)
+            t.start()
+            t0 = time.monotonic()
+            res = priv.check_privacy_shield(lock_dir=lock_dir, mesh_socks=[sock_path], timeout=0.15)
+            elapsed = time.monotonic() - t0
+            t.join(timeout=2.0)
+            self.assertTrue(res["shieldActive"])
+            self.assertEqual(res["reason"], "mesh_timeout")
+            self.assertLess(elapsed, 0.7)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -1002,9 +1002,9 @@ sock_path, flag_path = sys.argv[1], sys.argv[2]
 srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
 srv.bind(sock_path)
 os.chmod(sock_path, 0o600)
-srv.listen(8)
-srv.settimeout(10.0)
-for _ in range(6):
+srv.listen(16)
+srv.settimeout(15.0)
+for _ in range(20):
     try:
         conn, _ = srv.accept()
     except OSError:
@@ -1026,21 +1026,73 @@ export MOCK_LOG="$TMP/priv-e2e.log"
 export MOCK_MODE="lua"
 : >"$MOCK_LOG"
 
-# Active privacy shield blocks oma-use shot, oma-use key, and oma-use bg shot with exit 126
+# Active privacy shield blocks oma-use shot, oma-use key, oma-use layout, and oma-use bg subcommands with exit 126
 set +e
 priv_shot_err=$(OMARCHY_MESH_SOCK="$PRIV_SOCK" OMA_USE_PRIVACY_GUARD=0 oma-use shot --out "$TMP/priv-blocked.png" 2>&1)
 priv_shot_rc=$?
+priv_shot_json=$(OMARCHY_MESH_SOCK="$PRIV_SOCK" oma-use shot --out "$TMP/priv-blocked-j.png" --json 2>&1)
+priv_shot_json_rc=$?
 priv_key_err=$(OMARCHY_MESH_SOCK="$PRIV_SOCK" oma-use key Return 2>&1)
 priv_key_rc=$?
+priv_layout_err=$(OMARCHY_MESH_SOCK="$PRIV_SOCK" oma-use layout show 2>&1)
+priv_layout_rc=$?
 priv_bg_err=$(OMARCHY_MESH_SOCK="$PRIV_SOCK" oma-use bg shot --out "$TMP/priv-bg-blocked.png" 2>&1)
 priv_bg_rc=$?
+priv_bg_lf_h=$(OMARCHY_MESH_SOCK="$PRIV_SOCK" oma-use bg live-fingerprint -h 2>&1)
+priv_bg_lf_h_rc=$?
+priv_bg_win_h=$(OMARCHY_MESH_SOCK="$PRIV_SOCK" oma-use bg windows -h 2>&1)
+priv_bg_win_h_rc=$?
+priv_bg_st=$(OMARCHY_MESH_SOCK="$PRIV_SOCK" oma-use bg status 2>&1)
+priv_bg_st_rc=$?
+priv_bg_env=$(OMARCHY_MESH_SOCK="$PRIV_SOCK" oma-use bg env 2>&1)
+priv_bg_env_rc=$?
+priv_bg_sess=$(OMARCHY_MESH_SOCK="$PRIV_SOCK" oma-use bg sessions 2>&1)
+priv_bg_sess_rc=$?
 set -e
 assert_eq "privacy.shot.blocked.rc" "$priv_shot_rc" "126"
 assert_contains "privacy.shot.blocked.msg" "$priv_shot_err" "blocked by active privacy shield"
+assert_eq "privacy.shot.json.blocked.rc" "$priv_shot_json_rc" "126"
+assert_eq "privacy.shot.json.blocked.code" "$(jq -r '.code' <<<"$priv_shot_json")" "privacy_shield_active"
 assert_eq "privacy.key.blocked.rc" "$priv_key_rc" "126"
 assert_contains "privacy.key.blocked.msg" "$priv_key_err" "blocked by active privacy shield"
+assert_eq "privacy.layout.blocked.rc" "$priv_layout_rc" "126"
+assert_contains "privacy.layout.blocked.msg" "$priv_layout_err" "blocked by active privacy shield"
 assert_eq "privacy.bg.shot.blocked.rc" "$priv_bg_rc" "126"
 assert_contains "privacy.bg.shot.blocked.msg" "$priv_bg_err" "blocked by active privacy shield"
+assert_eq "privacy.bg.lf_h.blocked.rc" "$priv_bg_lf_h_rc" "126"
+assert_contains "privacy.bg.lf_h.blocked.msg" "$priv_bg_lf_h" "blocked by active privacy shield"
+assert_eq "privacy.bg.win_h.blocked.rc" "$priv_bg_win_h_rc" "126"
+assert_contains "privacy.bg.win_h.blocked.msg" "$priv_bg_win_h" "blocked by active privacy shield"
+assert_eq "privacy.bg.status.blocked.rc" "$priv_bg_st_rc" "126"
+assert_contains "privacy.bg.status.blocked.msg" "$priv_bg_st" "blocked by active privacy shield"
+assert_eq "privacy.bg.env.blocked.rc" "$priv_bg_env_rc" "126"
+assert_contains "privacy.bg.env.blocked.msg" "$priv_bg_env" "blocked by active privacy shield"
+assert_eq "privacy.bg.sessions.blocked.rc" "$priv_bg_sess_rc" "126"
+assert_contains "privacy.bg.sessions.blocked.msg" "$priv_bg_sess" "blocked by active privacy shield"
+
+# P0 regression: PATH spoofing (fake id + fake python3) MUST NOT bypass privacy shield!
+SPOOF_BIN="$TMP/spoof-bin"
+mkdir -p "$SPOOF_BIN"
+cat >"$SPOOF_BIN/id" <<'SPOOF'
+#!/bin/bash
+echo 999999
+SPOOF
+cat >"$SPOOF_BIN/python3" <<'SPOOF'
+#!/bin/bash
+exit 0
+SPOOF
+chmod +x "$SPOOF_BIN/id" "$SPOOF_BIN/python3"
+set +e
+spoof_live_err=$(OMARCHY_MESH_SOCK="$PRIV_SOCK" PATH="$SPOOF_BIN:$PATH" oma-use shot --out "$TMP/priv-spoof.png" 2>&1)
+spoof_live_rc=$?
+spoof_bg_err=$(OMARCHY_MESH_SOCK="$PRIV_SOCK" PATH="$SPOOF_BIN:$PATH" oma-use bg shot --out "$TMP/priv-bg-spoof.png" 2>&1)
+spoof_bg_rc=$?
+set -e
+assert_eq "privacy.path_spoof.live.rc" "$spoof_live_rc" "126"
+assert_contains "privacy.path_spoof.live.msg" "$spoof_live_err" "blocked by active privacy shield"
+assert_eq "privacy.path_spoof.bg.rc" "$spoof_bg_rc" "126"
+assert_contains "privacy.path_spoof.bg.msg" "$spoof_bg_err" "blocked by active privacy shield"
+
 if [[ -s $MOCK_LOG ]]; then
   echo "FAIL: capture/input ran despite active privacy shield! Log: $(cat "$MOCK_LOG")" >&2
   exit 1
