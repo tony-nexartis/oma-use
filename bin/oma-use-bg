@@ -274,7 +274,15 @@ bg_pid_is_bg_compositor() {
   [[ -r "/proc/$pid/cmdline" ]] || return 1
   local cmd
   cmd=$(tr '\0' ' ' <"/proc/$pid/cmdline" 2>/dev/null || true)
-  [[ $cmd == *sway* || $cmd == *"$BG_STATE_DIR/boot.sh"* || $cmd == *dbus-run-session* ]]
+  if [[ $cmd == *"$BG_STATE_DIR/sway.conf"* || $cmd == *"$BG_STATE_DIR/boot.sh"* ]]; then
+    return 0
+  fi
+  if [[ ( $cmd == *sway* || $cmd == *dbus-run-session* ) && -r "/proc/$pid/environ" ]]; then
+    if tr '\0' '\n' <"/proc/$pid/environ" 2>/dev/null | grep -Fqx "XDG_RUNTIME_DIR=$BG_RT_DIR"; then
+      return 0
+    fi
+  fi
+  return 1
 }
 
 bg_terminate_pid() {
@@ -1927,7 +1935,7 @@ cmd_doctor() {
 
   rec_pid=$(bg_read_recorded_pid)
   if [[ -n $rec_pid ]]; then
-    if kill -0 "$rec_pid" 2>/dev/null; then
+    if bg_pid_is_bg_compositor "$rec_pid"; then
       pid_alive=true
     elif [[ $up == false ]]; then
       stale_pid=true

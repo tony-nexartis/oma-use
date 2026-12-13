@@ -114,6 +114,42 @@ class TestWaylandProtocolProbe(unittest.TestCase):
             self.assertFalse(mdata["reachable"])
             self.assertFalse(mdata["protocols"]["ext_image_copy_capture_v1"])
 
+    def test_probe_cumulative_deadline_caps_trickle_server(self):
+        import time
+
+        with tempfile.TemporaryDirectory() as td:
+            sock_path = Path(td) / "wayland-trickle"
+            srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            srv.bind(str(sock_path))
+            srv.listen(1)
+
+            def trickle():
+                try:
+                    srv.settimeout(2.0)
+                    conn, _ = srv.accept()
+                    with conn:
+                        _ = conn.recv(4096)
+                        # Send 1-byte chunks every 0.05s without wl_callback::done
+                        for _ in range(30):
+                            try:
+                                conn.sendall(b"\x00")
+                            except OSError:
+                                break
+                            time.sleep(0.05)
+                except OSError:
+                    pass
+                finally:
+                    srv.close()
+
+            t = threading.Thread(target=trickle, daemon=True)
+            t.start()
+            t0 = time.monotonic()
+            res = ptr.probe_protocol_summary(str(sock_path), timeout=0.2)
+            elapsed = time.monotonic() - t0
+            t.join(timeout=2.0)
+            self.assertFalse(res["reachable"])
+            self.assertLess(elapsed, 0.8)
+
 
 if __name__ == "__main__":
     unittest.main()

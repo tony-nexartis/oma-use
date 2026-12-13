@@ -70,17 +70,27 @@ def wl_parse_globals(buf: bytes):
     return out
 
 
+MAX_REGISTRY_BYTES = 1024 * 1024
+
+
 def _fetch_registry_globals(s: socket.socket, timeout: float = 1.5) -> list[tuple[int, str, int]]:
     # wl_display(1)::get_registry(op=1)->2 + wl_display(1)::sync(op=0)->3
+    deadline = time.monotonic() + max(0.05, float(timeout))
+    s.settimeout(max(0.05, deadline - time.monotonic()))
     s.sendall(wl_msg(1, 1, struct.pack("<I", 2)) + wl_msg(1, 0, struct.pack("<I", 3)))
-    s.settimeout(timeout)
-    buf = b""
+    buf = bytearray()
     done = False
     while not done:
-        chunk = s.recv(8192)
+        rem = deadline - time.monotonic()
+        if rem <= 0:
+            raise TimeoutError("Wayland registry probe timed out")
+        if len(buf) >= MAX_REGISTRY_BYTES:
+            raise OSError("Wayland registry response exceeded size cap")
+        s.settimeout(max(0.001, rem))
+        chunk = s.recv(min(8192, MAX_REGISTRY_BYTES - len(buf)))
         if not chunk:
             break
-        buf += chunk
+        buf.extend(chunk)
         # wl_callback(3)::done(op=0) marks end of initial registry burst
         pos = 0
         while pos + 8 <= len(buf):
@@ -92,7 +102,7 @@ def _fetch_registry_globals(s: socket.socket, timeout: float = 1.5) -> list[tupl
             if oid == 3 and op == 0:
                 done = True
             pos += sz
-    return wl_parse_globals(buf)
+    return wl_parse_globals(bytes(buf))
 
 
 def probe_wayland_globals(sock_path: str, timeout: float = 1.0) -> dict[str, int]:

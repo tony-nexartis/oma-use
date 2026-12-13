@@ -855,6 +855,10 @@ BG_WAYLAND_DISPLAY='wayland-0'
 BG_SWAYSOCK='$BG_HARD_SESS_RT/sway-ipc.1000.${SAFE_PID}.sock'
 BG_PID='${SAFE_PID}'
 EOF
+doc_reused=$(PATH="$BG_HARD_MOCK:$REPO_DIR/bin:$PATH" XDG_RUNTIME_DIR="$BG_HARD_HOST_RT" OMA_USE_BG_STATE_DIR="$BG_HARD_STATE_BASE" \
+  oma-use bg --session stale doctor --json)
+assert_eq "bg.doctor.reused_pid.alive" "$(jq -r '.pidAlive' <<<"$doc_reused")" "false"
+assert_eq "bg.doctor.reused_pid.stale" "$(jq -r '.stalePid' <<<"$doc_reused")" "true"
 PATH="$BG_HARD_MOCK:$REPO_DIR/bin:$PATH" XDG_RUNTIME_DIR="$BG_HARD_HOST_RT" OMA_USE_BG_STATE_DIR="$BG_HARD_STATE_BASE" \
   oma-use bg --session stale stop >/dev/null
 kill -0 "$SAFE_PID" 2>/dev/null || { echo "FAIL: bg stop killed unrelated live PID $SAFE_PID!" >&2; exit 1; }
