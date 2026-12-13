@@ -19,10 +19,12 @@ import warnings
 warnings.filterwarnings("ignore", category=DeprecationWarning)
 
 INTERACTIVE_ROLES = {
+    "button",
     "push button",
     "toggle button",
     "link",
     "entry",
+    "editable text",
     "password text",
     "combo box",
     "check box",
@@ -33,9 +35,12 @@ INTERACTIVE_ROLES = {
     "menu",
     "page tab",
     "tab",
+    "tab page",
     "spin button",
+    "spin box",
     "slider",
     "switch",
+    "option",
     "list item",
     "tree item",
     "text",
@@ -65,6 +70,7 @@ TEXT_ROLES = {
     "label",
     "static",
     "text",
+    "editable text",
     "entry",
     "alert",
     "status bar",
@@ -73,13 +79,16 @@ TEXT_ROLES = {
     "list item",
     "link",
     "push button",
+    "button",
     "caption",
     "description value",
 }
 
 ROLE_SHORT = {
+    "button": "button",
     "push button": "button",
     "toggle button": "toggle",
+    "editable text": "text",
     "password text": "password",
     "combo box": "select",
     "check box": "checkbox",
@@ -88,10 +97,17 @@ ROLE_SHORT = {
     "check menu item": "menuitem",
     "radio menu item": "menuitem",
     "page tab": "tab",
+    "tab page": "tab",
     "spin button": "spinbox",
+    "spin box": "spinbox",
     "list item": "item",
     "tree item": "treeitem",
 }
+
+LABEL_CHILD_ROLES = {"label", "static", "text", "filler", "panel"}
+DEFAULT_WALK_TIMEOUT = float(os.environ.get("OMA_USE_A11Y_TIMEOUT", "5.0"))
+DEFAULT_ATSPI_RPC_TIMEOUT_MS = int(os.environ.get("OMA_USE_A11Y_RPC_TIMEOUT_MS", "800"))
+MAX_REASONABLE_COORD = 100000
 
 
 def get_sway_windows(swaysock: str | None) -> list[dict]:
@@ -127,7 +143,14 @@ def get_sway_windows(swaysock: str | None) -> list[dict]:
     return wins
 
 
-def match_window_rect(app_name: str, frame_name: str, frame_w: int, frame_h: int, wins: list[dict]) -> dict | None:
+def match_window_rect(
+    app_name: str,
+    frame_name: str,
+    frame_w: int,
+    frame_h: int,
+    wins: list[dict],
+    pid: int | None = None,
+) -> dict | None:
     if not wins:
         return None
     fn = (frame_name or "").lower()
@@ -140,10 +163,18 @@ def match_window_rect(app_name: str, frame_name: str, frame_w: int, frame_h: int
         wt = (w.get("title") or "").lower()
         wa = (w.get("app_id") or "").lower()
         rx, ry, rw, rh = w["rect"]
+        if pid is not None and pid > 0 and w.get("pid") == pid:
+            score += 80
         if fn and wt and (fn == wt or fn in wt or wt in fn):
             score += 50
-        if an and wa and (an in wa or wa in an):
-            score += 20
+        if an and wa:
+            if an == wa or an in wa or wa in an:
+                score += 20
+            # Match reverse-DNS Wayland app_ids (e.g. org.example.myapp <-> myapp)
+            wa_leaf = wa.rsplit(".", 1)[-1]
+            an_leaf = an.rsplit(".", 1)[-1]
+            if wa_leaf and an_leaf and (wa_leaf == an_leaf or wa_leaf in an_leaf or an_leaf in wa_leaf):
+                score += 25
         if an in ("chromium", "chrome", "brave") and ("chrom" in wa or "brave" in wa):
             score += 20
         if frame_w > 0 and frame_h > 0:
@@ -159,17 +190,271 @@ def match_window_rect(app_name: str, frame_name: str, frame_w: int, frame_h: int
     return best
 
 
-def _load_atspi():
+def _load_atspi(rpc_timeout_ms: int = DEFAULT_ATSPI_RPC_TIMEOUT_MS):
     try:
         import gi
         gi.require_version("Atspi", "2.0")
         from gi.repository import Atspi
+        if hasattr(Atspi, "set_timeout") and rpc_timeout_ms > 0:
+            try:
+                Atspi.set_timeout(int(rpc_timeout_ms), int(min(2500, max(rpc_timeout_ms, rpc_timeout_ms * 2))))
+            except Exception:
+                pass
         return Atspi
     except Exception as exc:
         raise RuntimeError(f"AT-SPI2 Python bindings unavailable: {exc}")
 
 
-def collect_tree(window_query: str = "", include_all: bool = False, swaysock: str | None = None, limit: int = 120) -> list[dict]:
+def _clean_text(raw: str | None) -> str:
+    if not raw:
+        return ""
+    return " ".join(str(raw).replace("\ufffc", " ").split())
+
+
+def _safe_role(node) -> str:
+    try:
+        return (node.get_role_name() or "").strip().lower()
+    except Exception:
+        return ""
+
+
+def _safe_raw_name(node) -> str:
+    try:
+        return _clean_text(node.get_name())
+    except Exception:
+        return ""
+
+
+def _safe_description(node) -> str:
+    try:
+        fn = getattr(node, "get_description", None)
+        return _clean_text(fn()) if fn else ""
+    except Exception:
+        return ""
+
+
+def _safe_process_id(node) -> int | None:
+    try:
+        fn = getattr(node, "get_process_id", None)
+        if not fn:
+            return None
+        pid = int(fn())
+        return pid if pid > 0 else None
+    except Exception:
+        return None
+
+
+def _safe_child_count(node, cap: int = 200) -> int:
+    try:
+        n = int(node.get_child_count())
+        if n <= 0:
+            return 0
+        return min(n, cap)
+    except Exception:
+        return 0
+
+
+def _safe_child_at(node, idx: int):
+    try:
+        return node.get_child_at_index(idx)
+    except Exception:
+        return None
+
+
+def _safe_text(node, max_chars: int = 2000) -> str:
+    try:
+        ti = node.get_text_iface()
+        if not ti:
+            return ""
+        n_chars = int(ti.get_character_count())
+        if 0 < n_chars <= max_chars:
+            return _clean_text(ti.get_text(0, n_chars))
+    except Exception:
+        pass
+    return ""
+
+
+def _safe_states(node, Atspi) -> dict[str, bool]:
+    out = {
+        "showing": False,
+        "visible": False,
+        "editable": False,
+        "focusable": False,
+        "defunct": False,
+    }
+    try:
+        states = node.get_state_set()
+        if not states:
+            return out
+        st_type = Atspi.StateType
+        out["showing"] = bool(states.contains(st_type.SHOWING))
+        out["visible"] = bool(states.contains(st_type.VISIBLE))
+        out["editable"] = bool(states.contains(st_type.EDITABLE))
+        out["focusable"] = bool(states.contains(st_type.FOCUSABLE))
+        defunct_enum = getattr(st_type, "DEFUNCT", None)
+        if defunct_enum is not None:
+            out["defunct"] = bool(states.contains(defunct_enum))
+    except Exception:
+        pass
+    return out
+
+
+def _resolve_labelled_by_name(node, Atspi) -> str:
+    try:
+        rel_fn = getattr(node, "get_relation_set", None)
+        rel_type = getattr(Atspi, "RelationType", None)
+        labelled_by = getattr(rel_type, "LABELLED_BY", None) if rel_type else None
+        if not rel_fn or labelled_by is None:
+            return ""
+        rels = rel_fn() or []
+        parts = []
+        for rel in rels:
+            try:
+                if rel.get_relation_type() != labelled_by:
+                    continue
+                n_targets = int(rel.get_n_targets())
+                for ti in range(min(max(n_targets, 0), 4)):
+                    tgt = rel.get_target(ti)
+                    if not tgt:
+                        continue
+                    tname = _safe_raw_name(tgt) or _safe_text(tgt, max_chars=240)
+                    if tname:
+                        parts.append(tname)
+            except Exception:
+                continue
+        return _clean_text(" ".join(parts))
+    except Exception:
+        return ""
+
+
+def _resolve_accessible_name(node, role: str, Atspi, editable: bool = False) -> str:
+    """Resolve accessible label with Qt6/QML Wayland fallbacks.
+
+    Qt Quick controls often leave the outer button/item accessible name empty while
+    exposing the visible label via description, LABELLED_BY relation, Text iface,
+    or a direct child label/text node.
+    """
+    name = _safe_raw_name(node)
+    if name:
+        return name
+
+    desc = _safe_description(node)
+    if desc:
+        return desc
+
+    if role in INTERACTIVE_ROLES or role in TEXT_ROLES or editable:
+        lbl = _resolve_labelled_by_name(node, Atspi)
+        if lbl:
+            return lbl
+
+    if editable or role in ("text", "editable text", "entry", "label", "static", "heading", "paragraph"):
+        txt = _safe_text(node, max_chars=240)
+        if txt:
+            return txt
+
+    if role in INTERACTIVE_ROLES:
+        n_ch = _safe_child_count(node, cap=6)
+        parts = []
+        for i in range(n_ch):
+            ch = _safe_child_at(node, i)
+            if not ch:
+                continue
+            ch_role = _safe_role(ch)
+            if ch_role in LABEL_CHILD_ROLES:
+                ch_txt = _safe_raw_name(ch) or _safe_text(ch, max_chars=160)
+                if ch_txt:
+                    parts.append(ch_txt)
+        if parts:
+            return _clean_text(" ".join(parts))
+
+    return ""
+
+
+def _valid_extents(x: int, y: int, w: int, h: int) -> bool:
+    if w < 4 or h < 4:
+        return False
+    if w > MAX_REASONABLE_COORD or h > MAX_REASONABLE_COORD:
+        return False
+    if abs(x) > MAX_REASONABLE_COORD or abs(y) > MAX_REASONABLE_COORD:
+        return False
+    return True
+
+
+def _resolve_extents(node, Atspi) -> tuple[int, int, int, int, str] | None:
+    """Resolve component bounds, falling back from SCREEN to WINDOW for Wayland Qt6/QML."""
+    try:
+        comp = node.get_component_iface()
+    except Exception:
+        return None
+    if not comp:
+        return None
+
+    coord_type = getattr(Atspi, "CoordType", None)
+    screen_ct = getattr(coord_type, "SCREEN", None)
+    window_ct = getattr(coord_type, "WINDOW", None)
+
+    candidates = []
+    if screen_ct is not None:
+        candidates.append((screen_ct, "screen"))
+    if window_ct is not None and window_ct != screen_ct:
+        candidates.append((window_ct, "window"))
+
+    for ct, space in candidates:
+        try:
+            ext = comp.get_extents(ct)
+            if not ext:
+                continue
+            ex, ey, ew, eh = int(ext.x), int(ext.y), int(ext.width), int(ext.height)
+            if _valid_extents(ex, ey, ew, eh):
+                return ex, ey, ew, eh, space
+        except Exception:
+            continue
+    return None
+
+
+def _map_extents_to_global(
+    ex: int,
+    ey: int,
+    ew: int,
+    eh: int,
+    coord_space: str,
+    win_rect: list[int],
+    include_all: bool,
+) -> tuple[int, int, int, int] | None:
+    wx, wy, ww, wh = win_rect
+    gx, gy = ex, ey
+    if ww > 0 and wh > 0:
+        if coord_space == "window":
+            gx = ex + wx
+            gy = ey + wy
+            if not include_all:
+                if gx + ew <= wx + 2 or gy + eh <= wy + 2 or gx >= wx + ww - 2 or gy >= wy + wh - 2:
+                    return None
+        else:
+            if not include_all:
+                in_local = (ex + ew > 2 and ey + eh > 2 and ex < ww - 2 and ey < wh - 2)
+                in_global = (ex + ew > wx + 2 and ey + eh > wy + 2 and ex < wx + ww - 2 and ey < wy + wh - 2)
+                if not (in_local or in_global):
+                    return None
+            if wx > 0 or wy > 0:
+                if ex < wx - 4 or ey < wy - 4 or (ex < ww and ey < wh and not (ex >= wx and ey >= wy)):
+                    gx = ex + wx
+                    gy = ey + wy
+                if not include_all:
+                    if gx + ew <= wx + 2 or gy + eh <= wy + 2 or gx >= wx + ww - 2 or gy >= wy + wh - 2:
+                        return None
+    if ew < 4 or eh < 4:
+        return None
+    return gx, gy, ew, eh
+
+
+def collect_tree(
+    window_query: str = "",
+    include_all: bool = False,
+    swaysock: str | None = None,
+    limit: int = 120,
+    timeout_sec: float = DEFAULT_WALK_TIMEOUT,
+) -> list[dict]:
     Atspi = _load_atspi()
     wins = get_sway_windows(swaysock)
     wq = window_query.lower().strip()
@@ -180,104 +465,100 @@ def collect_tree(window_query: str = "", include_all: bool = False, swaysock: st
 
     items = []
     seen_keys = set()
+    global_deadline = time.monotonic() + max(0.1, float(timeout_sec))
 
-    def walk(node, app_name: str, win_rect: list[int], win_title: str, win_id, depth: int = 0):
+    def walk(node, app_name: str, win_rect: list[int], win_title: str, win_id, app_pid: int | None, app_deadline: float, depth: int = 0):
         if depth > 22 or len(items) >= limit:
             return
-        try:
-            role = (node.get_role_name() or "").strip().lower()
-            name = " ".join((node.get_name() or "").split())
-            states = node.get_state_set()
-            showing = states.contains(Atspi.StateType.SHOWING)
-            visible = states.contains(Atspi.StateType.VISIBLE)
-            editable = states.contains(Atspi.StateType.EDITABLE)
-            focusable = states.contains(Atspi.StateType.FOCUSABLE)
+        now = time.monotonic()
+        if now >= global_deadline or now >= app_deadline:
+            return
 
-            if role in ("frame", "window", "dialog") and depth <= 2:
-                fw = fh = 0
-                try:
-                    comp = node.get_component_iface()
-                    if comp:
-                        ext = comp.get_extents(Atspi.CoordType.SCREEN)
-                        fw, fh = ext.width, ext.height
-                except Exception:
-                    pass
-                matched = match_window_rect(app_name, name, fw, fh, wins)
-                if matched:
-                    win_rect = matched["rect"]
-                    win_title = matched["title"]
-                    win_id = matched["id"]
-                if wq:
-                    hay = f"{app_name} {name} {win_title} {win_id or ''}".lower()
-                    if wq not in hay:
-                        return
+        states = _safe_states(node, Atspi)
+        if states["defunct"]:
+            return
 
-            want = include_all or (role in INTERACTIVE_ROLES) or editable or (focusable and bool(name) and role not in CONTAINER_ROLES)
-            if not include_all and (role in CONTAINER_ROLES or (role == "text" and not editable)):
-                want = False
+        role = _safe_role(node)
+        showing = states["showing"]
+        visible = states["visible"]
+        editable = states["editable"]
+        focusable = states["focusable"]
 
-            if want and (name or editable) and (include_all or showing or visible):
-                comp = node.get_component_iface()
-                if comp:
-                    ext = comp.get_extents(Atspi.CoordType.SCREEN)
-                    ex, ey, ew, eh = int(ext.x), int(ext.y), int(ext.width), int(ext.height)
-                    if ew >= 4 and eh >= 4:
-                        wx, wy, ww, wh = win_rect
-                        gx, gy = ex, ey
-                        if ww > 0 and wh > 0:
-                            if not include_all:
-                                in_local = (ex + ew > 2 and ey + eh > 2 and ex < ww - 2 and ey < wh - 2)
-                                in_global = (ex + ew > wx + 2 and ey + eh > wy + 2 and ex < wx + ww - 2 and ey < wy + wh - 2)
-                                if not (in_local or in_global):
-                                    ew = 0
-                            if ew > 0 and (wx > 0 or wy > 0):
-                                if ex < wx - 4 or ey < wy - 4 or (ex < ww and ey < wh and not (ex >= wx and ey >= wy)):
-                                    gx = ex + wx
-                                    gy = ey + wy
-                                if not include_all:
-                                    if gx + ew <= wx + 2 or gy + eh <= wy + 2 or gx >= wx + ww - 2 or gy >= wy + wh - 2:
-                                        ew = 0
+        if role in ("frame", "window", "dialog") and depth <= 2:
+            raw_name = _safe_raw_name(node)
+            fw = fh = 0
+            ext_res = _resolve_extents(node, Atspi)
+            if ext_res:
+                _, _, fw, fh, _ = ext_res
+            node_pid = _safe_process_id(node) or app_pid
+            matched = match_window_rect(app_name, raw_name, fw, fh, wins, pid=node_pid)
+            if matched:
+                win_rect = matched["rect"]
+                win_title = matched["title"]
+                win_id = matched["id"]
+            if wq:
+                hay = f"{app_name} {raw_name} {win_title} {win_id or ''}".lower()
+                if wq not in hay:
+                    return
 
-                        if ew >= 4:
-                            cx = gx + ew // 2
-                            cy = gy + eh // 2
-                            short_role = ROLE_SHORT.get(role, role)
-                            dedup = (short_role, name[:60], cx // 6, cy // 6)
-                            if dedup not in seen_keys:
-                                seen_keys.add(dedup)
-                                items.append({
-                                    "role": short_role,
-                                    "raw_role": role,
-                                    "name": name[:120],
-                                    "cx": cx,
-                                    "cy": cy,
-                                    "box": [gx, gy, ew, eh],
-                                    "app": app_name,
-                                    "window_id": win_id,
-                                    "editable": bool(editable),
-                                })
+        want = include_all or (role in INTERACTIVE_ROLES) or editable or (focusable and role not in CONTAINER_ROLES)
+        if not include_all and (role in CONTAINER_ROLES or (role == "text" and not editable)):
+            want = False
 
-            n_ch = node.get_child_count()
-            for i in range(min(n_ch, 200)):
-                ch = node.get_child_at_index(i)
-                if ch:
-                    walk(ch, app_name, win_rect, win_title, win_id, depth + 1)
-        except Exception:
-            pass
+        if want and (include_all or showing or visible):
+            name = _resolve_accessible_name(node, role, Atspi, editable=editable)
+            if name or editable:
+                ext_res = _resolve_extents(node, Atspi)
+                if ext_res:
+                    ex, ey, ew, eh, space = ext_res
+                    mapped = _map_extents_to_global(ex, ey, ew, eh, space, win_rect, include_all)
+                    if mapped:
+                        gx, gy, mw, mh = mapped
+                        cx = gx + mw // 2
+                        cy = gy + mh // 2
+                        short_role = ROLE_SHORT.get(role, role)
+                        dedup = (short_role, name[:60], cx // 6, cy // 6)
+                        if dedup not in seen_keys:
+                            seen_keys.add(dedup)
+                            items.append({
+                                "role": short_role,
+                                "raw_role": role,
+                                "name": name[:120],
+                                "cx": cx,
+                                "cy": cy,
+                                "box": [gx, gy, mw, mh],
+                                "app": app_name,
+                                "window_id": win_id,
+                                "editable": bool(editable),
+                            })
+
+        n_ch = _safe_child_count(node, cap=200)
+        for i in range(n_ch):
+            if len(items) >= limit or time.monotonic() >= min(global_deadline, app_deadline):
+                break
+            ch = _safe_child_at(node, i)
+            if ch:
+                walk(ch, app_name, win_rect, win_title, win_id, app_pid, app_deadline, depth + 1)
 
     for i in range(n_apps):
-        try:
-            app = desktop.get_child_at_index(i)
-            if not app:
-                continue
-            aname = (app.get_name() or "app").strip()
-            default_win = match_window_rect(aname, "", 0, 0, wins)
-            default_rect = default_win["rect"] if default_win else [0, 0, 0, 0]
-            default_title = default_win["title"] if default_win else ""
-            default_id = default_win["id"] if default_win else None
-            walk(app, aname, default_rect, default_title, default_id, 0)
-        except Exception:
+        now = time.monotonic()
+        if now >= global_deadline or len(items) >= limit:
+            break
+        remaining_apps = max(1, n_apps - i)
+        rem_time = max(0.05, global_deadline - now)
+        app_budget = rem_time if remaining_apps == 1 else max(0.25, rem_time / remaining_apps * 1.5)
+        app_deadline = min(global_deadline, now + app_budget)
+
+        app = _safe_child_at(desktop, i)
+        if not app:
             continue
+        aname = _safe_raw_name(app) or "app"
+        apid = _safe_process_id(app)
+        default_win = match_window_rect(aname, "", 0, 0, wins, pid=apid)
+        default_rect = default_win["rect"] if default_win else [0, 0, 0, 0]
+        default_title = default_win["title"] if default_win else ""
+        default_id = default_win["id"] if default_win else None
+        walk(app, aname, default_rect, default_title, default_id, apid, app_deadline, 0)
 
     items.sort(key=lambda it: (it["cy"] // 16, it["cx"]))
     for idx, it in enumerate(items, 1):
@@ -285,7 +566,12 @@ def collect_tree(window_query: str = "", include_all: bool = False, swaysock: st
     return items
 
 
-def collect_text(window_query: str = "", swaysock: str | None = None, limit: int = 200) -> list[dict]:
+def collect_text(
+    window_query: str = "",
+    swaysock: str | None = None,
+    limit: int = 200,
+    timeout_sec: float = DEFAULT_WALK_TIMEOUT,
+) -> list[dict]:
     """Read visible text directly from AT-SPI2 without taking screenshots."""
     Atspi = _load_atspi()
     wins = get_sway_windows(swaysock)
@@ -297,86 +583,89 @@ def collect_text(window_query: str = "", swaysock: str | None = None, limit: int
 
     chunks = []
     seen = set()
+    global_deadline = time.monotonic() + max(0.1, float(timeout_sec))
 
-    def walk(node, app_name: str, win_rect: list[int], win_title: str, depth: int = 0):
+    def walk(node, app_name: str, win_rect: list[int], win_title: str, app_pid: int | None, app_deadline: float, depth: int = 0):
         if depth > 22 or len(chunks) >= limit:
             return
-        try:
-            role = (node.get_role_name() or "").strip().lower()
-            name = " ".join((node.get_name() or "").split())
-            states = node.get_state_set()
-            showing = states.contains(Atspi.StateType.SHOWING)
-            visible = states.contains(Atspi.StateType.VISIBLE)
+        now = time.monotonic()
+        if now >= global_deadline or now >= app_deadline:
+            return
 
-            if role in ("frame", "window", "dialog") and depth <= 2:
-                matched = match_window_rect(app_name, name, 0, 0, wins)
-                if matched:
-                    win_rect = matched["rect"]
-                    win_title = matched["title"]
-                if wq:
-                    hay = f"{app_name} {name} {win_title}".lower()
-                    if wq not in hay:
-                        return
+        states = _safe_states(node, Atspi)
+        if states["defunct"]:
+            return
 
-            if (showing or visible) and role in TEXT_ROLES:
-                txt = ""
-                try:
-                    ti = node.get_text_iface()
-                    if ti:
-                        n_chars = ti.get_character_count()
-                        if 0 < n_chars <= 2000:
-                            raw = ti.get_text(0, n_chars) or ""
-                            # Strip object replacement characters Chromium emits for inline children
-                            txt = " ".join(raw.replace("\ufffc", " ").split())
-                except Exception:
-                    pass
-                if not txt:
-                    txt = name
+        role = _safe_role(node)
+        name = _safe_raw_name(node)
+        showing = states["showing"]
+        visible = states["visible"]
 
-                if txt and len(txt) >= 1:
-                    # Viewport check when bounds are known
-                    in_view = True
-                    wx, wy, ww, wh = win_rect
-                    if ww > 0 and wh > 0:
-                        try:
-                            comp = node.get_component_iface()
-                            if comp:
-                                ext = comp.get_extents(Atspi.CoordType.SCREEN)
-                                ex, ey, ew, eh = int(ext.x), int(ext.y), int(ext.width), int(ext.height)
-                                if ew > 0 and eh > 0:
-                                    in_local = (ex + ew > 0 and ey + eh > 0 and ex < ww and ey < wh)
-                                    in_global = (ex + ew > wx and ey + eh > wy and ex < wx + ww and ey < wy + wh)
-                                    in_view = in_local or in_global
-                        except Exception:
-                            pass
-                    if in_view:
-                        key = (win_title or app_name, txt)
-                        if key not in seen:
-                            seen.add(key)
-                            chunks.append({
-                                "app": app_name,
-                                "window": win_title or app_name,
-                                "role": ROLE_SHORT.get(role, role),
-                                "text": txt,
-                            })
+        if role in ("frame", "window", "dialog") and depth <= 2:
+            node_pid = _safe_process_id(node) or app_pid
+            matched = match_window_rect(app_name, name, 0, 0, wins, pid=node_pid)
+            if matched:
+                win_rect = matched["rect"]
+                win_title = matched["title"]
+            if wq:
+                hay = f"{app_name} {name} {win_title}".lower()
+                if wq not in hay:
+                    return
 
-            for i in range(min(node.get_child_count(), 200)):
-                ch = node.get_child_at_index(i)
-                if ch:
-                    walk(ch, app_name, win_rect, win_title, depth + 1)
-        except Exception:
-            pass
+        if (showing or visible) and role in TEXT_ROLES:
+            txt = _safe_text(node, max_chars=2000)
+            if not txt:
+                txt = name or _safe_description(node)
+
+            if txt and len(txt) >= 1:
+                in_view = True
+                wx, wy, ww, wh = win_rect
+                if ww > 0 and wh > 0:
+                    ext_res = _resolve_extents(node, Atspi)
+                    if ext_res:
+                        ex, ey, ew, eh, space = ext_res
+                        if space == "window":
+                            gx, gy = ex + wx, ey + wy
+                            in_view = (gx + ew > wx and gy + eh > wy and gx < wx + ww and gy < wy + wh)
+                        else:
+                            in_local = (ex + ew > 0 and ey + eh > 0 and ex < ww and ey < wh)
+                            in_global = (ex + ew > wx and ey + eh > wy and ex < wx + ww and ey < wy + wh)
+                            in_view = in_local or in_global
+                if in_view:
+                    key = (win_title or app_name, txt)
+                    if key not in seen:
+                        seen.add(key)
+                        chunks.append({
+                            "app": app_name,
+                            "window": win_title or app_name,
+                            "role": ROLE_SHORT.get(role, role),
+                            "text": txt,
+                        })
+
+        n_ch = _safe_child_count(node, cap=200)
+        for i in range(n_ch):
+            if len(chunks) >= limit or time.monotonic() >= min(global_deadline, app_deadline):
+                break
+            ch = _safe_child_at(node, i)
+            if ch:
+                walk(ch, app_name, win_rect, win_title, app_pid, app_deadline, depth + 1)
 
     for i in range(n_apps):
-        try:
-            app = desktop.get_child_at_index(i)
-            if not app:
-                continue
-            aname = (app.get_name() or "app").strip()
-            dw = match_window_rect(aname, "", 0, 0, wins)
-            walk(app, aname, dw["rect"] if dw else [0, 0, 0, 0], dw["title"] if dw else aname, 0)
-        except Exception:
+        now = time.monotonic()
+        if now >= global_deadline or len(chunks) >= limit:
+            break
+        remaining_apps = max(1, n_apps - i)
+        rem_time = max(0.05, global_deadline - now)
+        app_budget = rem_time if remaining_apps == 1 else max(0.25, rem_time / remaining_apps * 1.5)
+        app_deadline = min(global_deadline, now + app_budget)
+
+        app = _safe_child_at(desktop, i)
+        if not app:
             continue
+        aname = _safe_raw_name(app) or "app"
+        apid = _safe_process_id(app)
+        dw = match_window_rect(aname, "", 0, 0, wins, pid=apid)
+        walk(app, aname, dw["rect"] if dw else [0, 0, 0, 0], dw["title"] if dw else aname, apid, app_deadline, 0)
 
     return chunks
 
@@ -580,6 +869,7 @@ def main():
     p_tree.add_argument("--swaysock", default=os.environ.get("SWAYSOCK", ""))
     p_tree.add_argument("--save-refs", default="")
     p_tree.add_argument("--limit", type=int, default=120)
+    p_tree.add_argument("--timeout", type=float, default=DEFAULT_WALK_TIMEOUT)
 
     p_read = sub.add_parser("read")
     p_read.add_argument("--window", default="")
@@ -587,6 +877,7 @@ def main():
     p_read.add_argument("--swaysock", default=os.environ.get("SWAYSOCK", ""))
     p_read.add_argument("--limit", type=int, default=200)
     p_read.add_argument("--ocr-image", default="")
+    p_read.add_argument("--timeout", type=float, default=DEFAULT_WALK_TIMEOUT)
 
     p_wait = sub.add_parser("wait")
     p_wait.add_argument("--name", default="")
@@ -616,7 +907,7 @@ def main():
     args = ap.parse_args()
 
     if args.cmd == "tree":
-        items = collect_tree(args.window, args.all, args.swaysock, args.limit)
+        items = collect_tree(args.window, args.all, args.swaysock, args.limit, timeout_sec=args.timeout)
         if args.save_refs:
             os.makedirs(os.path.dirname(args.save_refs), exist_ok=True)
             with open(args.save_refs, "w") as f:
@@ -628,7 +919,7 @@ def main():
         return
 
     if args.cmd == "read":
-        chunks = collect_text(args.window, args.swaysock, args.limit)
+        chunks = collect_text(args.window, args.swaysock, args.limit, timeout_sec=args.timeout)
         source = "at-spi2"
         if not chunks and args.ocr_image and os.path.isfile(args.ocr_image):
             ocr_txt = ocr_image(args.ocr_image)
@@ -654,8 +945,9 @@ def main():
             raise SystemExit("oma-use bg wait: specify --name QUERY or --role ROLE")
         deadline = time.monotonic() + max(0.2, args.timeout)
         while True:
+            rem = max(0.1, deadline - time.monotonic())
             try:
-                items = collect_tree(args.window, False, args.swaysock, 160)
+                items = collect_tree(args.window, False, args.swaysock, 160, timeout_sec=min(DEFAULT_WALK_TIMEOUT, rem))
                 hit = find_target(items, None, args.name, args.role)
                 if hit:
                     if args.save_refs:
