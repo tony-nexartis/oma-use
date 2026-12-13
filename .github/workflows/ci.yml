@@ -15,7 +15,7 @@ jobs:
       - name: Syntax check (bash -n & py_compile)
         run: |
           bash -n bin/oma-use bin/oma-use-bg bin/omarchy-hyprland-window-* lib/oma-use-hypr.sh lib/oma-use-audit.sh install.sh uninstall.sh test/run.sh
-          python3 -c 'import ast, sys; [ast.parse(open(p).read()) for p in sys.argv[1:]]' lib/oma-use-bg-pointer.py lib/oma-use-a11y.py lib/oma-use-layout.py test/test_*.py
+          python3 -c 'import ast, sys; [ast.parse(open(p).read()) for p in sys.argv[1:]]' lib/oma-use-bg-pointer.py lib/oma-use-privacy.py lib/oma-use-a11y.py lib/oma-use-layout.py test/test_*.py
           jq empty plugin/0xkaitou.oma-use/*.json plugin/0xkaitou.oma-use/i18n/*.json
       - name: ShellCheck
         run: shellcheck -x bin/oma-use bin/oma-use-bg bin/omarchy-hyprland-window-* lib/oma-use-hypr.sh lib/oma-use-audit.sh install.sh uninstall.sh test/run.sh

@@ -80,6 +80,31 @@ run_helper() {
   fi
 }
 
+oma_require_privacy_clear() {
+  local uid lock_dir default_sock has_signal=false
+  uid=$(id -u)
+  lock_dir="/run/user/${uid}/omarchy/privacy-shield.d"
+  default_sock="/run/user/${uid}/omarchy/mesh.sock"
+  if [[ -d $lock_dir ]] && compgen -G "$lock_dir/*.lock" >/dev/null 2>&1; then
+    has_signal=true
+  elif [[ -e $lock_dir && ! -r $lock_dir ]]; then
+    has_signal=true
+  elif [[ -e $default_sock || -L $default_sock ]]; then
+    has_signal=true
+  elif [[ -n ${OMARCHY_MESH_SOCK:-} && ( -e $OMARCHY_MESH_SOCK || -L $OMARCHY_MESH_SOCK ) ]]; then
+    has_signal=true
+  fi
+  [[ $has_signal == true ]] || return 0
+
+  local priv_py=""
+  priv_py=$(lib_file oma-use-privacy.py 2>/dev/null || true)
+  if [[ -z $priv_py ]] || ! command -v python3 >/dev/null 2>&1; then
+    echo "oma-use: blocked by active privacy shield check (privacy helper unavailable)" >&2
+    exit 126
+  fi
+  python3 "$priv_py" check || exit 126
+}
+
 usage() {
   cat <<'EOF'
 oma-use — Fast, zero-dependency Computer Use CLI for Omarchy (Hyprland + Wayland)
@@ -857,6 +882,7 @@ EOF
       fi ;;
 
     start)
+      oma_require_privacy_clear
       local monitor="" out="" audio=false mic=false json=false
       while [[ $# -gt 0 ]]; do
         case "$1" in
@@ -1525,10 +1551,18 @@ cmd_doctor() {
     fi
   fi
 
+  local priv_json='{"shieldActive":false,"reason":"clear"}'
+  local priv_py=""
+  priv_py=$(lib_file oma-use-privacy.py 2>/dev/null || true)
+  if [[ -n $priv_py ]] && command -v python3 >/dev/null 2>&1; then
+    priv_json=$(python3 "$priv_py" status --json 2>/dev/null || true)
+    [[ -n $priv_json ]] || priv_json='{"shieldActive":false,"reason":"unavailable"}'
+  fi
+
   if [[ $json == true ]]; then
     jq -n --arg version "$OMA_USE_VERSION" --arg hyprland "$hypr_ver" --argjson lua "$lua_mode" \
-      --arg wayland "$wd" --argjson tools "$tools_json" --argjson wlProtocols "$wl_proto_json" \
-      '{version: $version, hyprland: $hyprland, hyprlandLua: $lua, waylandDisplay: $wayland, waylandProtocols: $wlProtocols, tools: $tools}'
+      --arg wayland "$wd" --argjson wlProtocols "$wl_proto_json" --argjson privacyShield "$priv_json" --argjson tools "$tools_json" \
+      '{version: $version, hyprland: $hyprland, hyprlandLua: $lua, waylandDisplay: $wayland, waylandProtocols: $wlProtocols, privacyShield: $privacyShield, tools: $tools}'
   else
     printf 'oma-use %s\n' "$OMA_USE_VERSION"
     printf 'Hyprland: %s (lua_dispatch=%s)\n' "$hypr_ver" "$lua_mode"
@@ -1539,6 +1573,9 @@ cmd_doctor() {
         "$(jq -r '.protocols.wp_security_context_v1 // false' <<<"$wl_proto_json")" \
         "$(jq -r '.protocols.zwlr_virtual_pointer_v1 // false' <<<"$wl_proto_json")"
     fi
+    printf 'Privacy:  shield_active=%s (reason=%s)\n' \
+      "$(jq -r '.shieldActive // false' <<<"$priv_json")" \
+      "$(jq -r '.reason // "unknown"' <<<"$priv_json")"
     jq -r '.[] | "  \(if .present then "[ok]" else "[--]" end) \(.name)\(if .present then "  " + .path else "" end)"' <<<"$tools_json"
   fi
 }
@@ -1613,6 +1650,13 @@ shift
 
 if [[ $sub != "bg" && $sub != "audit" ]] && declare -F oma_audit_init >/dev/null 2>&1; then
   oma_audit_init "oma-use" "$sub" "live"
+fi
+
+if [[ ${1:-} != "-h" && ${1:-} != "--help" ]]; then
+  case "$sub" in
+    state|windows|ls|batch|window|win|workspace|ws|shot|screenshot|launch|open|click|scroll|drag|key|type|cursor|clip|clipboard)
+      oma_require_privacy_clear ;;
+  esac
 fi
 
 case "$sub" in

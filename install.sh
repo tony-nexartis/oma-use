@@ -57,6 +57,7 @@ install -m 0644 "$SRC_DIR/lib/oma-use-audit.sh" "$LIB_DIR/oma-use-audit.sh"
 install -m 0755 "$SRC_DIR/lib/oma-use-bg-pointer.py" "$LIB_DIR/oma-use-bg-pointer.py"
 install -m 0755 "$SRC_DIR/lib/oma-use-a11y.py" "$LIB_DIR/oma-use-a11y.py"
 install -m 0755 "$SRC_DIR/lib/oma-use-layout.py" "$LIB_DIR/oma-use-layout.py"
+install -m 0755 "$SRC_DIR/lib/oma-use-privacy.py" "$LIB_DIR/oma-use-privacy.py"
 install -m 0644 "$SRC_DIR/skill/SKILL.md" "$SKILL_DIR/SKILL.md"
 
 # Wire the agent skill into any installed coding-agent harness skill directories

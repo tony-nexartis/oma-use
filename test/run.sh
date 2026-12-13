@@ -4,7 +4,7 @@
 set -euo pipefail
 
 # Isolate mocked CLI tests from caller-level agent live-display guard variables and live display sockets
-unset OMA_USE_NO_LIVE_LAUNCH OMA_ALLOW_LIVE_DISPLAY WAYLAND_DISPLAY DISPLAY HYPRLAND_INSTANCE_SIGNATURE
+unset OMA_USE_NO_LIVE_LAUNCH OMA_ALLOW_LIVE_DISPLAY WAYLAND_DISPLAY DISPLAY HYPRLAND_INSTANCE_SIGNATURE OMARCHY_MESH_SOCK
 unset OMA_USE_AUDIT OMA_USE_AUDIT_LOG OMA_USE_AGENT OMA_USE_RUN_ID CLAUDECODE CLAUDE_CODE_ENTRYPOINT \
   AGY_SESSION_ID ANTIGRAVITY_CLI CODEX_CI CODEX_SANDBOX CODEX_THREAD_ID PI_SESSION PI_CODING_AGENT HERDR_SESSION HERDR_AGENT
 
@@ -35,7 +35,7 @@ echo "=== 1. Syntax check (bash -n & py_compile) ==="
 bash -n "$REPO_DIR"/bin/oma-use "$REPO_DIR"/bin/oma-use-bg "$REPO_DIR"/bin/omarchy-hyprland-window-* \
   "$REPO_DIR"/lib/oma-use-hypr.sh "$REPO_DIR"/lib/oma-use-audit.sh "$REPO_DIR"/install.sh "$REPO_DIR"/uninstall.sh "$REPO_DIR"/test/run.sh
 python3 -c 'import ast, sys; [ast.parse(open(p).read()) for p in sys.argv[1:]]' \
-  "$REPO_DIR"/lib/oma-use-bg-pointer.py "$REPO_DIR"/lib/oma-use-a11y.py "$REPO_DIR"/lib/oma-use-layout.py "$REPO_DIR"/test/test_*.py
+  "$REPO_DIR"/lib/oma-use-bg-pointer.py "$REPO_DIR"/lib/oma-use-privacy.py "$REPO_DIR"/lib/oma-use-a11y.py "$REPO_DIR"/lib/oma-use-layout.py "$REPO_DIR"/test/test_*.py
 jq empty "$REPO_DIR"/plugin/0xkaitou.oma-use/*.json "$REPO_DIR"/plugin/0xkaitou.oma-use/i18n/*.json
 (( ++PASS ))
 
@@ -269,6 +269,7 @@ HOME="$FAKE_HOME" XDG_CONFIG_HOME="$FAKE_HOME/.config" XDG_STATE_HOME="$FAKE_HOM
 [[ -x "$FAKE_HOME/.local/lib/oma-use/oma-use-bg-pointer.py" ]] || { echo "FAIL: bg pointer helper not installed" >&2; exit 1; }
 [[ -x "$FAKE_HOME/.local/lib/oma-use/oma-use-a11y.py" ]] || { echo "FAIL: a11y helper not installed" >&2; exit 1; }
 [[ -x "$FAKE_HOME/.local/lib/oma-use/oma-use-layout.py" ]] || { echo "FAIL: layout helper not installed" >&2; exit 1; }
+[[ -x "$FAKE_HOME/.local/lib/oma-use/oma-use-privacy.py" ]] || { echo "FAIL: privacy helper not installed" >&2; exit 1; }
 [[ -r "$FAKE_HOME/.agents/skills/oma-use/SKILL.md" ]] || { echo "FAIL: skill not installed" >&2; exit 1; }
 [[ -r "$FAKE_HOME/.config/omarchy/plugins/0xkaitou.oma-use/manifest.json" ]] || { echo "FAIL: bar plugin not installed" >&2; exit 1; }
 [[ -r "$FAKE_HOME/.config/omarchy/plugins/0xkaitou.oma-use/BarWidget.qml" ]] || { echo "FAIL: bar plugin QML missing" >&2; exit 1; }
@@ -990,5 +991,72 @@ assert_eq "audit.symlink.refused" "$(stat -c%s "$SYM_TARGET")" "0"
 WIN_AUDIT="$TMP/audit-window.jsonl"
 OMA_USE_AUDIT_LOG="$WIN_AUDIT" oma-use window list --json >/dev/null
 assert_eq "audit.window.recorded" "$(jq -r '.command' "$WIN_AUDIT")" "window"
+
+echo "=== 13. Test privacy shield gate end-to-end (oma-use & oma-use bg) ==="
+PRIV_SOCK="$TMP/mesh-privacy-e2e.sock"
+PRIV_FLAG="$TMP/mesh-privacy-active.flag"
+echo "1" >"$PRIV_FLAG"
+python3 - "$PRIV_SOCK" "$PRIV_FLAG" <<'PY' &
+import json, os, socket, sys
+sock_path, flag_path = sys.argv[1], sys.argv[2]
+srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+srv.bind(sock_path)
+os.chmod(sock_path, 0o600)
+srv.listen(8)
+srv.settimeout(10.0)
+for _ in range(6):
+    try:
+        conn, _ = srv.accept()
+    except OSError:
+        break
+    with conn:
+        _ = conn.recv(4096)
+        active = os.path.exists(flag_path) and open(flag_path).read().strip() == "1"
+        resp = {"jsonrpc": "2.0", "id": 1, "result": {"shield_active": active}}
+        conn.sendall((json.dumps(resp) + "\n").encode("utf-8"))
+srv.close()
+PY
+PRIV_SRV_PID=$!
+for _ in $(seq 1 40); do
+  [[ -S $PRIV_SOCK ]] && break
+  sleep 0.05
+done
+
+export MOCK_LOG="$TMP/priv-e2e.log"
+export MOCK_MODE="lua"
+: >"$MOCK_LOG"
+
+# Active privacy shield blocks oma-use shot, oma-use key, and oma-use bg shot with exit 126
+set +e
+priv_shot_err=$(OMARCHY_MESH_SOCK="$PRIV_SOCK" OMA_USE_PRIVACY_GUARD=0 oma-use shot --out "$TMP/priv-blocked.png" 2>&1)
+priv_shot_rc=$?
+priv_key_err=$(OMARCHY_MESH_SOCK="$PRIV_SOCK" oma-use key Return 2>&1)
+priv_key_rc=$?
+priv_bg_err=$(OMARCHY_MESH_SOCK="$PRIV_SOCK" oma-use bg shot --out "$TMP/priv-bg-blocked.png" 2>&1)
+priv_bg_rc=$?
+set -e
+assert_eq "privacy.shot.blocked.rc" "$priv_shot_rc" "126"
+assert_contains "privacy.shot.blocked.msg" "$priv_shot_err" "blocked by active privacy shield"
+assert_eq "privacy.key.blocked.rc" "$priv_key_rc" "126"
+assert_contains "privacy.key.blocked.msg" "$priv_key_err" "blocked by active privacy shield"
+assert_eq "privacy.bg.shot.blocked.rc" "$priv_bg_rc" "126"
+assert_contains "privacy.bg.shot.blocked.msg" "$priv_bg_err" "blocked by active privacy shield"
+if [[ -s $MOCK_LOG ]]; then
+  echo "FAIL: capture/input ran despite active privacy shield! Log: $(cat "$MOCK_LOG")" >&2
+  exit 1
+fi
+(( ++PASS ))
+
+# doctor remains unblocked and reports privacyShield.shieldActive == true
+priv_doc=$(OMARCHY_MESH_SOCK="$PRIV_SOCK" oma-use doctor --json)
+assert_eq "privacy.doctor.active" "$(jq -r '.privacyShield.shieldActive' <<<"$priv_doc")" "true"
+
+# When shield becomes inactive, oma-use shot succeeds normally
+echo "0" >"$PRIV_FLAG"
+priv_ok_path=$(OMARCHY_MESH_SOCK="$PRIV_SOCK" oma-use shot --out "$TMP/priv-allowed.png")
+assert_eq "privacy.shot.allowed" "$priv_ok_path" "$TMP/priv-allowed.png"
+
+kill "$PRIV_SRV_PID" 2>/dev/null || true
+wait "$PRIV_SRV_PID" 2>/dev/null || true
 
 echo "ALL TESTS PASSED ($PASS assertions)"
