@@ -1852,8 +1852,18 @@ cmd_wait() {
     [[ -n $name ]] && args+=(--name "$name")
     [[ -n $role ]] && args+=(--role "$role")
     [[ -n $win_q ]] && args+=(--window "$win_q")
-    local res
-    res=$(bg_run_a11y "${args[@]}")
+    local res err_file err_msg rc=0
+    err_file=$(mktemp "${TMPDIR:-/tmp}/oma-bg-wait-err-XXXXXX")
+    res=$(bg_run_a11y "${args[@]}" 2>"$err_file") || rc=$?
+    err_msg=$(cat "$err_file" 2>/dev/null || true)
+    rm -f "$err_file"
+    if (( rc != 0 )); then
+      if [[ $err_msg == *"timed out"* ]]; then
+        oma_emit_error "$json" "timeout" "${OMA_EXIT_TIMEOUT:-124}" "${err_msg:-oma-use bg wait: timed out}"
+      else
+        oma_emit_error "$json" "wait_failed" "$rc" "${err_msg:-oma-use bg wait: failed}"
+      fi
+    fi
     if [[ $json == true ]]; then
       printf '%s\n' "$res"
     else

@@ -75,10 +75,7 @@ oma_audit_finish() {
   run_id="${OMA_USE_RUN_ID:-}"
 
   dir=$(dirname -- "$_OMA_AUDIT_LOG")
-  mkdir -p "$dir" 2>/dev/null || return "$rc"
-  if [[ ! -e $_OMA_AUDIT_LOG ]]; then
-    (umask 077 && : >"$_OMA_AUDIT_LOG") 2>/dev/null || return "$rc"
-  fi
+  [[ ! -L $_OMA_AUDIT_LOG ]] || return "$rc"
 
   if command -v jq >/dev/null 2>&1; then
     line=$(jq -cn \
@@ -94,7 +91,9 @@ oma_audit_finish() {
       '{ts: $ts, tool: $tool, command: $command, session: $session, exitCode: $exitCode, durationMs: $durationMs, pid: $pid}
        + (if $agent != "" then {agent: $agent} else {} end)
        + (if $runId != "" then {runId: $runId} else {} end)' 2>/dev/null || true)
-    [[ -n $line ]] && printf '%s\n' "$line" >>"$_OMA_AUDIT_LOG" 2>/dev/null || true
+    if [[ -n $line ]]; then
+      (umask 077 && mkdir -p "$dir" && [[ ! -L $_OMA_AUDIT_LOG ]] && printf '%s\n' "$line" >>"$_OMA_AUDIT_LOG") 2>/dev/null || true
+    fi
   fi
   return "$rc"
 }

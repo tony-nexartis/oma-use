@@ -72,6 +72,14 @@ lib_file() {
   return 1
 }
 
+run_helper() {
+  if [[ ${_OMA_AUDIT_ACTIVE:-false} == true ]]; then
+    "$@"
+  else
+    exec "$@"
+  fi
+}
+
 usage() {
   cat <<'EOF'
 oma-use — Fast, zero-dependency Computer Use CLI for Omarchy (Hyprland + Wayland)
@@ -204,12 +212,12 @@ EOF
   shift
 
   case "$sub" in
-    list|ls)    exec "$(helper_bin omarchy-hyprland-window-list)" "$@" ;;
-    focus)      exec "$(helper_bin omarchy-hyprland-window-focus)" "$@" ;;
-    split)      exec "$(helper_bin omarchy-hyprland-window-split)" "$@" ;;
-    move)       exec "$(helper_bin omarchy-hyprland-window-move)" "$@" ;;
-    swap)       exec "$(helper_bin omarchy-hyprland-window-swap)" "$@" ;;
-    resize)     exec "$(helper_bin omarchy-hyprland-window-resize)" "$@" ;;
+    list|ls)    run_helper "$(helper_bin omarchy-hyprland-window-list)" "$@" ;;
+    focus)      run_helper "$(helper_bin omarchy-hyprland-window-focus)" "$@" ;;
+    split)      run_helper "$(helper_bin omarchy-hyprland-window-split)" "$@" ;;
+    move)       run_helper "$(helper_bin omarchy-hyprland-window-move)" "$@" ;;
+    swap)       run_helper "$(helper_bin omarchy-hyprland-window-swap)" "$@" ;;
+    resize)     run_helper "$(helper_bin omarchy-hyprland-window-resize)" "$@" ;;
     float)
       local mode="${1:-toggle}" target="${2:-}"
       case "$mode" in
@@ -1312,10 +1320,11 @@ cmd_drag() {
         shift ;;
     esac
   done
-  [[ $x1 =~ ^-?[0-9]+$ && $y1 =~ ^-?[0-9]+$ && $x2 =~ ^-?[0-9]+$ && $y2 =~ ^-?[0-9]+$ ]] || {
+  [[ $x1 =~ ^-?[0-9]+$ && $y1 =~ ^-?[0-9]+$ && $x2 =~ ^-?[0-9]+$ && $y2 =~ ^-?[0-9]+$ && $steps =~ ^[+]?[0-9]+$ ]] || {
     echo "Usage: oma-use drag <x1> <y1> <x2> <y2> [--steps 12] [--button left] [--json]" >&2
     exit 1
   }
+  steps=$(( 10#${steps#+} ))
   local ptr_py minx miny w h
   ptr_py=$(lib_file oma-use-bg-pointer.py)
   read -r minx miny w h < <(live_desktop_bounds)
@@ -1586,7 +1595,7 @@ cmd_audit() {
   fi
   local entries='[]'
   if [[ -r $log_path && $tail_n -gt 0 ]]; then
-    entries=$(tail -n "$tail_n" "$log_path" | jq -s '.' 2>/dev/null || echo '[]')
+    entries=$(tail -n "$tail_n" "$log_path" | jq -R 'fromjson? | select(type == "object")' 2>/dev/null | jq -s '.' 2>/dev/null || echo '[]')
   fi
   if [[ $json == true ]]; then
     jq -n --arg path "$log_path" --argjson enabled "$enabled" --argjson entries "$entries" \
@@ -1605,14 +1614,6 @@ shift
 if [[ $sub != "bg" && $sub != "audit" ]] && declare -F oma_audit_init >/dev/null 2>&1; then
   oma_audit_init "oma-use" "$sub" "live"
 fi
-
-run_helper() {
-  if [[ ${_OMA_AUDIT_ACTIVE:-false} == true ]]; then
-    "$@"
-  else
-    exec "$@"
-  fi
-}
 
 case "$sub" in
   -h|--help|help)  usage; exit 0 ;;

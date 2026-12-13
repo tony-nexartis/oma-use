@@ -960,4 +960,33 @@ assert_eq "bg.audit.tool" "$(jq -r '.tool' <<<"$last_audit")" "oma-use-bg"
 assert_eq "bg.audit.session" "$(jq -r '.session' <<<"$last_audit")" "auditdemo"
 assert_eq "bg.audit.agent" "$(jq -r '.agent' <<<"$last_audit")" "herdr"
 
+# Regression: concurrent audit writers must never truncate each other, symlinks refused, corrupt lines tolerated, window subcommand audited
+CONC_AUDIT="$TMP/audit-concurrent.jsonl"
+conc_pids=()
+for ci in $(seq 1 12); do
+  OMA_USE_AUDIT_LOG="$CONC_AUDIT" OMA_USE_RUN_ID="conc-$ci" oma-use version >/dev/null &
+  conc_pids+=($!)
+done
+for cpid in "${conc_pids[@]}"; do wait "$cpid"; done
+assert_eq "audit.concurrent.lines" "$(wc -l <"$CONC_AUDIT")" "12"
+assert_eq "audit.concurrent.mode" "$(stat -c '%a' "$CONC_AUDIT")" "600"
+assert_eq "audit.concurrent.valid_json" "$(jq -s 'length' "$CONC_AUDIT")" "12"
+
+# Corrupt line in audit file does not break oma-use audit --json
+printf '{corrupt-line-not-json\n' >>"$CONC_AUDIT"
+conc_dump=$(OMA_USE_AUDIT_LOG="$CONC_AUDIT" oma-use audit --tail 20 --json)
+assert_eq "audit.corrupt.tolerated" "$(jq '.entries | length' <<<"$conc_dump")" "12"
+
+# Symlink audit log target must be refused
+SYM_TARGET="$TMP/audit-sym-target.txt"
+: >"$SYM_TARGET"
+ln -s "$SYM_TARGET" "$TMP/audit-symlink.jsonl"
+OMA_USE_AUDIT_LOG="$TMP/audit-symlink.jsonl" oma-use version >/dev/null
+assert_eq "audit.symlink.refused" "$(stat -c%s "$SYM_TARGET")" "0"
+
+# oma-use window list fires EXIT audit trap via run_helper
+WIN_AUDIT="$TMP/audit-window.jsonl"
+OMA_USE_AUDIT_LOG="$WIN_AUDIT" oma-use window list --json >/dev/null
+assert_eq "audit.window.recorded" "$(jq -r '.command' "$WIN_AUDIT")" "window"
+
 echo "ALL TESTS PASSED ($PASS assertions)"
