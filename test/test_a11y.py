@@ -380,6 +380,37 @@ class TestAtspiQt6Stability(unittest.TestCase):
         assert m2 is not None
         self.assertEqual(m2["id"], 1)
 
+    def test_desktop_get_child_count_error_and_bare_save_refs_filename(self):
+        import os
+        import tempfile
+
+        class BrokenDesktop:
+            def get_child_count(self):
+                raise RuntimeError("D-Bus session lost")
+
+        class FakeBrokenAtspi:
+            @staticmethod
+            def get_desktop(_idx):
+                return BrokenDesktop()
+
+        with mock.patch.object(a11y, "_load_atspi", return_value=FakeBrokenAtspi):
+            with self.assertRaises(RuntimeError) as ctx1:
+                a11y.collect_tree()
+            self.assertIn("AT-SPI2 desktop unreachable", str(ctx1.exception))
+            with self.assertRaises(RuntimeError) as ctx2:
+                a11y.collect_text()
+            self.assertIn("AT-SPI2 desktop unreachable", str(ctx2.exception))
+
+        # Relative bare filename with empty dirname must succeed without FileNotFoundError
+        orig_cwd = os.getcwd()
+        with tempfile.TemporaryDirectory() as td:
+            try:
+                os.chdir(td)
+                a11y._save_refs_file("refs.json", [{"ref": 1, "name": "OK"}])
+                self.assertTrue((Path(td) / "refs.json").is_file())
+            finally:
+                os.chdir(orig_cwd)
+
 
 if __name__ == "__main__":
     unittest.main()

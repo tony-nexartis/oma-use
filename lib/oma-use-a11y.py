@@ -459,7 +459,10 @@ def collect_tree(
     wins = get_sway_windows(swaysock)
     wq = window_query.lower().strip()
     desktop = Atspi.get_desktop(0)
-    n_apps = desktop.get_child_count()
+    try:
+        n_apps = int(desktop.get_child_count()) if desktop is not None else -1
+    except Exception as exc:
+        raise RuntimeError(f"AT-SPI2 desktop unreachable (is AT_SPI_BUS_ADDRESS running?): {exc}") from exc
     if n_apps < 0:
         raise RuntimeError("AT-SPI2 desktop unreachable (is AT_SPI_BUS_ADDRESS running?)")
 
@@ -577,7 +580,10 @@ def collect_text(
     wins = get_sway_windows(swaysock)
     wq = window_query.lower().strip()
     desktop = Atspi.get_desktop(0)
-    n_apps = desktop.get_child_count()
+    try:
+        n_apps = int(desktop.get_child_count()) if desktop is not None else -1
+    except Exception as exc:
+        raise RuntimeError(f"AT-SPI2 desktop unreachable (is AT_SPI_BUS_ADDRESS running?): {exc}") from exc
     if n_apps < 0:
         raise RuntimeError("AT-SPI2 desktop unreachable (is AT_SPI_BUS_ADDRESS running?)")
 
@@ -858,6 +864,14 @@ def annotate_image(in_png: str, out_png: str, grid_step: int = 0, som_items: lis
         annotate_with_magick(in_png, out_png, grid_step, som_items)
 
 
+def _save_refs_file(path: str, items: list[dict]) -> None:
+    parent = os.path.dirname(path)
+    if parent:
+        os.makedirs(parent, exist_ok=True)
+    with open(path, "w") as f:
+        json.dump(items, f, indent=2)
+
+
 def main():
     ap = argparse.ArgumentParser(prog="oma-use-a11y")
     sub = ap.add_subparsers(dest="cmd", required=True)
@@ -909,9 +923,7 @@ def main():
     if args.cmd == "tree":
         items = collect_tree(args.window, args.all, args.swaysock, args.limit, timeout_sec=args.timeout)
         if args.save_refs:
-            os.makedirs(os.path.dirname(args.save_refs), exist_ok=True)
-            with open(args.save_refs, "w") as f:
-                json.dump(items, f, indent=2)
+            _save_refs_file(args.save_refs, items)
         if args.json:
             print(json.dumps(items, indent=2))
         else:
@@ -951,9 +963,7 @@ def main():
                 hit = find_target(items, None, args.name, args.role)
                 if hit:
                     if args.save_refs:
-                        os.makedirs(os.path.dirname(args.save_refs), exist_ok=True)
-                        with open(args.save_refs, "w") as f:
-                            json.dump(items, f, indent=2)
+                        _save_refs_file(args.save_refs, items)
                     print(json.dumps(hit))
                     return
             except Exception:
@@ -970,9 +980,7 @@ def main():
         if items is None:
             items = collect_tree(args.window, False, args.swaysock, 160)
             if args.refs_file:
-                os.makedirs(os.path.dirname(args.refs_file), exist_ok=True)
-                with open(args.refs_file, "w") as f:
-                    json.dump(items, f, indent=2)
+                _save_refs_file(args.refs_file, items)
         target = find_target(items, args.ref, args.name, args.role)
         if not target:
             if args.ref is not None:
