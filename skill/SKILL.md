@@ -99,6 +99,13 @@ oma-use find <query> [--json]                  # searches live `omarchy commands
 oma-use doctor [--json]
 ```
 
+## Privacy Shield (Fail-Closed Gate, Exit 126)
+
+`oma-use` and `oma-use bg` enforce a kernel-backed Privacy Shield gate before desktop state/window/layout, capture, launch, and input commands:
+- Checks live `flock` locks in `/run/user/<uid>/omarchy/privacy-shield.d/*.lock` (kernel UID) and JSON-RPC `privacy.status` on `/run/user/<uid>/omarchy/mesh.sock` and `$OMARCHY_MESH_SOCK`.
+- **Fail-closed (`exit 126`):** Exits `126` (`"code":"privacy_shield_active"` with `--json`) when the shield is active or if the lock dir, socket, or privacy helper errors/times out. Cannot be bypassed via env vars or `PATH`.
+- `oma-use doctor [--json]` remains unblocked and reports `privacyShield`. If a command exits `126`, stop and tell the user Privacy Shield is active.
+
 ## Rules
 - **Never use the user's live desktop or live browsers unless explicitly requested** — always run GUI apps, browser QA, and visual checks inside `oma-use bg` (which enforces an isolated hidden display and isolated browser profile so Chromium/Brave never leaks tabs via `SingletonSocket`), or mock openers in tests. Set `OMA_USE_NO_LIVE_LAUNCH=1` in agent environments to hard-block `oma-use launch` against the live desktop.
 - **Never pop any visual preview, image viewer, or QA window over the user's live desktop** — including `omarchy agent look plugin/app/theme` (which flashes a floating window on live Hyprland even with `no_initial_focus`), `imv`, `mpv`, `omaview`, or browser previews. Do all visual inspection, app/UI review, and screenshot QA inside `oma-use bg` (or by reading PNG files directly without opening a window on the user's workspace).

@@ -298,6 +298,7 @@ HOME="$FAKE_HOME" XDG_CONFIG_HOME="$FAKE_HOME/.config" XDG_STATE_HOME="$FAKE_HOM
 [[ ! -e "$FAKE_HOME/.local/bin/oma-use" ]] || { echo "FAIL: oma-use not removed" >&2; exit 1; }
 [[ ! -e "$FAKE_HOME/.claude/skills/oma-use" ]] || { echo "FAIL: claude skill link not removed" >&2; exit 1; }
 [[ ! -e "$FAKE_HOME/.config/omarchy/plugins/0xkaitou.oma-use" ]] || { echo "FAIL: bar plugin not removed" >&2; exit 1; }
+[[ ! -e "$FAKE_HOME/.local/state/oma-use" ]] || { echo "FAIL: state dir not removed" >&2; exit 1; }
 oma_uninst_log=$(cat "$FAKE_OMA_LOG")
 assert_contains "uninstall.plugin.disable" "$oma_uninst_log" "omarchy plugin disable 0xkaitou.oma-use"
 assert_contains "uninstall.plugin.remove" "$oma_uninst_log" "omarchy bar remove 0xkaitou.oma-use"

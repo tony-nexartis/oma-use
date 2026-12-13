@@ -146,6 +146,15 @@ oma-use audit [--tail N] [--json]
 oma-use version [--json]
 ```
 
+## Privacy Shield (Fail-Closed Gate, Exit `126`)
+
+`oma-use` and `oma-use bg` enforce a kernel-backed, non-bypassable Privacy Shield check (`lib/oma-use-privacy.py`) before desktop inspection, window/layout control, capture, launch, or input commands (including `oma-use bg` session, capture, and input commands).
+
+- **Lock-file check:** Probes `/run/user/<uid>/omarchy/privacy-shield.d/*.lock` via `flock(LOCK_EX | LOCK_NB)` using the kernel UID (stale lock files whose holder died do not wedge `oma-use`).
+- **Mesh socket check:** Queries JSON-RPC `privacy.status` (`shield_active`) on `/run/user/<uid>/omarchy/mesh.sock` and optional `$OMARCHY_MESH_SOCK` (UID-owned, mode `0600`).
+- **Fail-closed (`exit 126`):** Fails open only when no lock or socket is active; if the shield is active—or if the lock directory, socket, or privacy helper is unreadable, errored, refused, or timed out—commands exit `126` (emitting `{"ok":false,"code":"privacy_shield_active","exitCode":126,...}` to stderr with `--json`). Environment variables and `PATH` spoofing cannot bypass the gate.
+- **Diagnostics:** `oma-use doctor [--json]`, `version`, `find`, `audit`, and `oma-use bg stop|clean` remain available; `oma-use doctor --json` reports `privacyShield`.
+
 ## Upstream Compatibility
 
 All `bin/omarchy-hyprland-window-*` helpers follow Omarchy's native `# omarchy:summary=` / `# omarchy:args=` / `# omarchy:examples=` metadata convention and pass `omarchy commands --check`.
