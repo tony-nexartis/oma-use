@@ -5,6 +5,8 @@ set -euo pipefail
 
 # Isolate mocked CLI tests from caller-level agent live-display guard variables and live display sockets
 unset OMA_USE_NO_LIVE_LAUNCH OMA_ALLOW_LIVE_DISPLAY WAYLAND_DISPLAY DISPLAY HYPRLAND_INSTANCE_SIGNATURE
+unset OMA_USE_AUDIT OMA_USE_AUDIT_LOG OMA_USE_AGENT OMA_USE_RUN_ID CLAUDECODE CLAUDE_CODE_ENTRYPOINT \
+  AGY_SESSION_ID ANTIGRAVITY_CLI CODEX_CI CODEX_SANDBOX CODEX_THREAD_ID PI_SESSION PI_CODING_AGENT HERDR_SESSION HERDR_AGENT
 
 REPO_DIR=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)
 TMP=$(mktemp -d)
@@ -31,7 +33,7 @@ assert_contains() {
 
 echo "=== 1. Syntax check (bash -n & py_compile) ==="
 bash -n "$REPO_DIR"/bin/oma-use "$REPO_DIR"/bin/oma-use-bg "$REPO_DIR"/bin/omarchy-hyprland-window-* \
-  "$REPO_DIR"/lib/oma-use-hypr.sh "$REPO_DIR"/install.sh "$REPO_DIR"/uninstall.sh "$REPO_DIR"/test/run.sh
+  "$REPO_DIR"/lib/oma-use-hypr.sh "$REPO_DIR"/lib/oma-use-audit.sh "$REPO_DIR"/install.sh "$REPO_DIR"/uninstall.sh "$REPO_DIR"/test/run.sh
 python3 -c 'import ast, sys; ast.parse(open(sys.argv[1]).read())' "$REPO_DIR"/lib/oma-use-bg-pointer.py
 (( ++PASS ))
 
@@ -261,6 +263,7 @@ HOME="$FAKE_HOME" XDG_CONFIG_HOME="$FAKE_HOME/.config" XDG_STATE_HOME="$FAKE_HOM
 [[ -x "$FAKE_HOME/.local/bin/oma-use-bg" ]] || { echo "FAIL: oma-use-bg not installed" >&2; exit 1; }
 [[ -x "$FAKE_HOME/.local/bin/omarchy-hyprland-window-batch" ]] || { echo "FAIL: window-batch not installed" >&2; exit 1; }
 [[ -r "$FAKE_HOME/.local/lib/oma-use/oma-use-hypr.sh" ]] || { echo "FAIL: lib not installed" >&2; exit 1; }
+[[ -r "$FAKE_HOME/.local/lib/oma-use/oma-use-audit.sh" ]] || { echo "FAIL: audit lib not installed" >&2; exit 1; }
 [[ -x "$FAKE_HOME/.local/lib/oma-use/oma-use-bg-pointer.py" ]] || { echo "FAIL: bg pointer helper not installed" >&2; exit 1; }
 [[ -x "$FAKE_HOME/.local/lib/oma-use/oma-use-a11y.py" ]] || { echo "FAIL: a11y helper not installed" >&2; exit 1; }
 [[ -x "$FAKE_HOME/.local/lib/oma-use/oma-use-layout.py" ]] || { echo "FAIL: layout helper not installed" >&2; exit 1; }
@@ -869,5 +872,92 @@ wait "$SAFE_PID" 2>/dev/null || true
 # oma-use doctor --json includes waylandProtocols object
 doc_proto=$(oma-use doctor --json)
 assert_eq "doctor.waylandProtocols.type" "$(jq -r '.waylandProtocols | type' <<<"$doc_proto")" "object"
+
+echo "=== 12. Test structured JSON output, exit codes & opt-in session audit ==="
+export MOCK_LOG="$TMP/json-audit.log"
+export MOCK_MODE="lua"
+: >"$MOCK_LOG"
+
+ver_json=$(oma-use version --json)
+assert_eq "version.json.schema" "$(jq -r '.schemaVersion' <<<"$ver_json")" "1"
+assert_eq "version.json.timeout" "$(jq -r '.exitCodes.timeout' <<<"$ver_json")" "124"
+assert_eq "version.json.blocked" "$(jq -r '.exitCodes.blocked' <<<"$ver_json")" "126"
+
+key_json=$(oma-use key ctrl+r --window 0x1111 --json)
+assert_eq "key.json.ok" "$(jq -r '.ok' <<<"$key_json")" "true"
+assert_eq "key.json.window" "$(jq -r '.window' <<<"$key_json")" "0x1111"
+
+type_json=$(oma-use type --window 0x2222 --json "top-secret-password-99")
+assert_eq "type.json.ok" "$(jq -r '.ok' <<<"$type_json")" "true"
+assert_eq "type.json.bytes" "$(jq -r '.bytes' <<<"$type_json")" "22"
+if grep -q "top-secret-password-99" <<<"$type_json"; then
+  echo "FAIL: type --json echoed raw typed text!" >&2
+  exit 1
+fi
+(( ++PASS ))
+
+cur_json=$(oma-use cursor move 320 240 --json)
+assert_eq "cursor.move.json.x" "$(jq -r '.x' <<<"$cur_json")" "320"
+
+clip_set_json=$(oma-use clip set --json "secret-clip-val")
+assert_eq "clip.set.json.bytes" "$(jq -r '.bytes' <<<"$clip_set_json")" "15"
+clip_get_json=$(oma-use clip get --json)
+assert_eq "clip.get.json.text" "$(jq -r '.text' <<<"$clip_get_json")" "secret-clip-val"
+
+# Structured JSON error + exit code 126 on live-launch block
+set +e
+blk_json=$(OMA_USE_NO_LIVE_LAUNCH=1 oma-use launch --url https://example.com --json 2>&1)
+blk_rc=$?
+set -e
+assert_eq "launch.json.blocked.rc" "$blk_rc" "126"
+assert_eq "launch.json.blocked.code" "$(jq -r '.code' <<<"$blk_json")" "live_launch_blocked"
+assert_eq "launch.json.blocked.exitCode" "$(jq -r '.exitCode' <<<"$blk_json")" "126"
+
+# Structured JSON error + exit code 124 on wait timeout
+rm -f "$MOCK_EXTRA_CLIENT"
+set +e
+to_json=$(MOCK_EXTRA_CLIENT="" oma-use launch --wait --timeout 0 --json "never-maps" 2>&1)
+to_rc=$?
+set -e
+assert_eq "launch.json.timeout.rc" "$to_rc" "124"
+assert_eq "launch.json.timeout.code" "$(jq -r '.code' <<<"$to_json")" "timeout"
+
+# Opt-in session audit JSONL: disabled by default -> no file created
+AUDIT_FILE="$TMP/audit-disabled.jsonl"
+XDG_STATE_HOME="$TMP/audit-state-off" oma-use version >/dev/null
+[[ ! -e "$TMP/audit-state-off/oma-use/audit.jsonl" ]] || { echo "FAIL: audit created when disabled" >&2; exit 1; }
+(( ++PASS ))
+
+# Opt-in session audit JSONL: enabled via OMA_USE_AUDIT_LOG -> 0600 file, metadata recorded, ZERO secret leakage
+AUDIT_FILE="$TMP/audit-enabled.jsonl"
+OMA_USE_AUDIT_LOG="$AUDIT_FILE" AGY_SESSION_ID="sess-1" OMA_USE_RUN_ID="run-77" \
+  oma-use type --window 0x2222 "super-secret-token-xyz" >/dev/null
+OMA_USE_AUDIT_LOG="$AUDIT_FILE" CLAUDECODE=1 \
+  oma-use clip set "another-secret-val" >/dev/null
+[[ -f $AUDIT_FILE ]] || { echo "FAIL: audit log not created when enabled" >&2; exit 1; }
+audit_mode=$(stat -c '%a' "$AUDIT_FILE")
+assert_eq "audit.file.mode" "$audit_mode" "600"
+audit_dump=$(OMA_USE_AUDIT_LOG="$AUDIT_FILE" oma-use audit --tail 5 --json)
+assert_eq "audit.entries.len" "$(jq '.entries | length' <<<"$audit_dump")" "2"
+assert_eq "audit.entry0.agent" "$(jq -r '.entries[0].agent' <<<"$audit_dump")" "agy"
+assert_eq "audit.entry0.runId" "$(jq -r '.entries[0].runId' <<<"$audit_dump")" "run-77"
+assert_eq "audit.entry0.command" "$(jq -r '.entries[0].command' <<<"$audit_dump")" "type"
+assert_eq "audit.entry1.agent" "$(jq -r '.entries[1].agent' <<<"$audit_dump")" "claude"
+if grep -qE "super-secret-token-xyz|another-secret-val" "$AUDIT_FILE"; then
+  echo "FAIL: secret text leaked into audit log!" >&2
+  exit 1
+fi
+(( ++PASS ))
+
+# bg --json stop & bg audit session tag
+BG_AUDIT_JSON=$(OMA_USE_AUDIT_LOG="$AUDIT_FILE" HERDR_SESSION="h1" BG_ENV_LOG="$BG_ENV_LOG" \
+  PATH="$BG_ENV_MOCK:$REPO_DIR/bin:$PATH" XDG_RUNTIME_DIR="$BG_HOST_RT" OMA_USE_BG_STATE_DIR="$BG_STATE_BASE" \
+  oma-use bg --session auditdemo stop --json)
+assert_eq "bg.stop.json.ok" "$(jq -r '.ok' <<<"$BG_AUDIT_JSON")" "true"
+assert_eq "bg.stop.json.session" "$(jq -r '.session' <<<"$BG_AUDIT_JSON")" "auditdemo"
+last_audit=$(tail -n 1 "$AUDIT_FILE")
+assert_eq "bg.audit.tool" "$(jq -r '.tool' <<<"$last_audit")" "oma-use-bg"
+assert_eq "bg.audit.session" "$(jq -r '.session' <<<"$last_audit")" "auditdemo"
+assert_eq "bg.audit.agent" "$(jq -r '.agent' <<<"$last_audit")" "herdr"
 
 echo "ALL TESTS PASSED ($PASS assertions)"

@@ -53,6 +53,7 @@ for f in "$SRC_DIR"/bin/omarchy-hyprland-window-*; do
   install -m 0755 "$f" "$BIN_DIR/$(basename "$f")"
 done
 install -m 0644 "$SRC_DIR/lib/oma-use-hypr.sh" "$LIB_DIR/oma-use-hypr.sh"
+install -m 0644 "$SRC_DIR/lib/oma-use-audit.sh" "$LIB_DIR/oma-use-audit.sh"
 install -m 0755 "$SRC_DIR/lib/oma-use-bg-pointer.py" "$LIB_DIR/oma-use-bg-pointer.py"
 install -m 0755 "$SRC_DIR/lib/oma-use-a11y.py" "$LIB_DIR/oma-use-a11y.py"
 install -m 0755 "$SRC_DIR/lib/oma-use-layout.py" "$LIB_DIR/oma-use-layout.py"

@@ -30,6 +30,21 @@ done
 # shellcheck source=lib/oma-use-hypr.sh
 source "$OMA_USE_LIB"
 
+OMA_USE_AUDIT_LIB=""
+for candidate in \
+  "$OMA_USE_BIN_DIR/../lib/oma-use-audit.sh" \
+  "$OMA_USE_BIN_DIR/../lib/oma-use/oma-use-audit.sh" \
+  "${XDG_DATA_HOME:-$HOME/.local/share}/oma-use/oma-use-audit.sh"; do
+  if [[ -r $candidate ]]; then
+    OMA_USE_AUDIT_LIB="$candidate"
+    break
+  fi
+done
+if [[ -n $OMA_USE_AUDIT_LIB ]]; then
+  # shellcheck source=lib/oma-use-audit.sh
+  source "$OMA_USE_AUDIT_LIB"
+fi
+
 helper_bin() {
   local name="$1"
   if [[ -x "$OMA_USE_BIN_DIR/$name" ]]; then
@@ -98,7 +113,8 @@ Input, Clipboard & Discovery (zero root / zero ydotool):
   clip <get|set> [text]                          Wayland clipboard helper (wl-paste / wl-copy)
   find <query> [--json]                          Search live omarchy commands & Hyprland Lua bindings
   doctor [--json]                                Check stock Omarchy/Wayland/AT-SPI2 capabilities and Hyprland mode
-  version                                        Show version
+  audit [--tail N] [--json]                      Inspect opt-in session audit metadata (OMA_USE_AUDIT=1 / OMA_USE_AUDIT_LOG)
+  version [--json]                               Show version and machine-readable exit code table
 
 Run `oma-use <command> --help` for details on any command.
 EOF
@@ -334,9 +350,10 @@ shot_grim_has_toplevel() {
 }
 
 shot_peek_guard() {
+  local json="${1:-false}"
   if [[ ${OMA_USE_NO_LIVE_LAUNCH:-0} == "1" && ${OMA_ALLOW_LIVE_DISPLAY:-0} != "1" ]]; then
-    echo "oma-use shot --peek: blocked while OMA_USE_NO_LIVE_LAUNCH=1 (temporarily switching live workspaces requires OMA_ALLOW_LIVE_DISPLAY=1 when explicitly requested)." >&2
-    exit 126
+    oma_emit_error "$json" "live_display_blocked" "${OMA_EXIT_BLOCKED:-126}" \
+      "oma-use shot --peek: blocked while OMA_USE_NO_LIVE_LAUNCH=1 (temporarily switching live workspaces requires OMA_ALLOW_LIVE_DISPLAY=1 when explicitly requested)."
   fi
 }
 
@@ -611,11 +628,10 @@ EOF
       if [[ $captured == false ]]; then
         rm -f "$out"
         if [[ $peek != true ]]; then
-          echo "oma-use shot: window $addr ($win_cls — $win_title) is on hidden workspace $win_ws (not visible on any active monitor) and offscreen capture did not return a frame." >&2
-          echo "Re-run with --peek to briefly switch to workspace $win_ws, capture, and restore your workspace/focus." >&2
-          exit 1
+          oma_emit_error "$json" "window_hidden" "${OMA_EXIT_ERR:-1}" \
+            "oma-use shot: window $addr ($win_cls — $win_title) is on hidden workspace $win_ws (not visible on any active monitor) and offscreen capture did not return a frame. Re-run with --peek to briefly switch to workspace $win_ws, capture, and restore your workspace/focus."
         fi
-        shot_peek_guard
+        shot_peek_guard "$json"
         local prev_ws prev_focus peek_delay
         prev_ws=$(hyprctl activeworkspace -j 2>/dev/null | jq -r '.id // empty' || true)
         prev_focus=$(hyprctl activewindow -j 2>/dev/null | jq -r '.address // empty' || true)
@@ -684,11 +700,10 @@ EOF
       if [[ $captured == false ]]; then
         rm -f "$out"
         if [[ $peek != true ]]; then
-          echo "oma-use shot: workspace $ws_id is hidden (not visible on any active monitor) and offscreen capture was unavailable." >&2
-          echo "Re-run with --peek to briefly switch to workspace $ws_id, capture monitor $mon_name, and restore your workspace/focus." >&2
-          exit 1
+          oma_emit_error "$json" "workspace_hidden" "${OMA_EXIT_ERR:-1}" \
+            "oma-use shot: workspace $ws_id is hidden (not visible on any active monitor) and offscreen capture was unavailable. Re-run with --peek to briefly switch to workspace $ws_id, capture monitor $mon_name, and restore your workspace/focus."
         fi
-        shot_peek_guard
+        shot_peek_guard "$json"
         local prev_ws prev_focus peek_delay
         prev_ws=$(jq -r --arg m "$mon_name" 'first(.[] | select(.name == $m) | .activeWorkspace.id) // empty' <<<"$monitors_json")
         [[ -n $prev_ws ]] || prev_ws=$(hyprctl activeworkspace -j 2>/dev/null | jq -r '.id // empty' || true)
@@ -1003,8 +1018,8 @@ EOF
   [[ -n $target ]] || { echo "Usage: oma-use launch [--url|--tui|--app] [--wait] <target>" >&2; exit 1; }
 
   if [[ ${OMA_USE_NO_LIVE_LAUNCH:-0} == "1" && ${OMA_ALLOW_LIVE_DISPLAY:-0} != "1" ]]; then
-    echo "oma-use launch: blocked while OMA_USE_NO_LIVE_LAUNCH=1 (use 'oma-use bg start && oma-use bg run -- ...' for the isolated hidden display, or set OMA_ALLOW_LIVE_DISPLAY=1 when explicitly requested)." >&2
-    exit 126
+    oma_emit_error "$json" "live_launch_blocked" "${OMA_EXIT_BLOCKED:-126}" \
+      "oma-use launch: blocked while OMA_USE_NO_LIVE_LAUNCH=1 (use 'oma-use bg start && oma-use bg run -- ...' for the isolated hidden display, or set OMA_ALLOW_LIVE_DISPLAY=1 when explicitly requested)."
   fi
 
   local before_addrs=""
@@ -1064,20 +1079,21 @@ EOF
     sleep 0.1
   done
 
-  echo "oma-use launch: timed out after ${timeout}s waiting for new window" >&2
-  return 1
+  oma_emit_error "$json" "timeout" "${OMA_EXIT_TIMEOUT:-124}" \
+    "oma-use launch: timed out after ${timeout}s waiting for new window"
 }
 
 # ---------- key & type ----------
 cmd_key() {
-  local combo="" target=""
+  local combo="" target="" json=false
   while [[ $# -gt 0 ]]; do
     case "$1" in
       -w|--window) target="${2:-}"; shift 2 ;;
       --window=*)  target="${1#*=}"; shift ;;
+      -j|--json)   json=true; shift ;;
       -h|--help)
         cat >&2 <<'EOF'
-Usage: oma-use key <combo> [--window ADDR]
+Usage: oma-use key <combo> [--window ADDR] [--json]
 
 Send a key or shortcut chord (e.g. ctrl+r, ctrl+shift+p, alt+t, Return, Escape).
 Uses Hyprland send_key_state down/up (no stuck keys, works on a targeted window without stealing focus).
@@ -1092,7 +1108,7 @@ EOF
         shift ;;
     esac
   done
-  [[ -n $combo ]] || { echo "Usage: oma-use key <combo> [--window ADDR]" >&2; exit 1; }
+  [[ -n $combo ]] || { echo "Usage: oma-use key <combo> [--window ADDR] [--json]" >&2; exit 1; }
 
   # Parse mods + key from combo (e.g. ctrl+shift+r -> mods="CTRL SHIFT", key="r")
   local IFS='+' parts=()
@@ -1113,9 +1129,8 @@ EOF
   local mod_str=""
   (( ${#mods[@]} > 0 )) && mod_str="${mods[*]}"
 
-  local win_lua="" win_legacy=""
+  local win_lua="" win_legacy="" addr=""
   if [[ -n $target ]]; then
-    local addr
     addr=$(oma_validate_addr "$target")
     win_lua=", window = \"address:$addr\""
     win_legacy=",address:$addr"
@@ -1142,25 +1157,30 @@ EOF
     wargs+=(-k "$key")
     wtype "${wargs[@]}"
   else
-    echo "oma-use key: failed to dispatch key combo" >&2
-    exit 1
+    oma_emit_error "$json" "dispatch_failed" "${OMA_EXIT_ERR:-1}" "oma-use key: failed to dispatch key combo"
+  fi
+
+  if [[ $json == true ]]; then
+    jq -n --arg combo "$combo" --arg window "$addr" \
+      '{ok: true, command: "key", combo: $combo} + (if $window != "" then {window: $window} else {} end)'
   fi
 }
 
 cmd_type() {
-  local target="" text=""
+  local target="" text="" json=false
   while [[ $# -gt 0 ]]; do
     case "$1" in
       -w|--window) target="${2:-}"; shift 2 ;;
       --window=*)  target="${1#*=}"; shift ;;
+      -j|--json)   json=true; shift ;;
       -h|--help)
-        echo "Usage: oma-use type [--window ADDR] <text>" >&2; exit 0 ;;
+        echo "Usage: oma-use type [--window ADDR] [--json] <text>" >&2; exit 0 ;;
       --) shift; text="$*"; break ;;
       *)  text="${text:+$text }$1"; shift ;;
     esac
   done
-  [[ -n $text ]] || { echo "Usage: oma-use type [--window ADDR] <text>" >&2; exit 1; }
-  command -v wtype >/dev/null 2>&1 || { echo "oma-use type: wtype is required" >&2; exit 1; }
+  [[ -n $text ]] || { echo "Usage: oma-use type [--window ADDR] [--json] <text>" >&2; exit 1; }
+  command -v wtype >/dev/null 2>&1 || oma_emit_error "$json" "missing_dep" "${OMA_EXIT_MISSING_DEP:-127}" "oma-use type: wtype is required"
 
   local prev_addr="" addr=""
   if [[ -n $target ]]; then
@@ -1175,6 +1195,12 @@ cmd_type() {
 
   if [[ -n $addr && -n $prev_addr && $prev_addr != "$addr" ]]; then
     oma_hypr_dispatch "hl.dsp.focus({ window = \"address:$prev_addr\" })" focuswindow "address:$prev_addr" || true
+  fi
+
+  if [[ $json == true ]]; then
+    local bytes="${#text}"
+    jq -n --argjson bytes "$bytes" --arg window "$addr" \
+      '{ok: true, command: "type", bytes: $bytes} + (if $window != "" then {window: $window} else {} end)'
   fi
 }
 
@@ -1193,13 +1219,14 @@ live_desktop_bounds() {
 }
 
 cmd_click() {
-  local x="" y="" button="left" dbl=false
+  local x="" y="" button="left" dbl=false json=false
   while [[ $# -gt 0 ]]; do
     case "$1" in
       --button) button="${2:-left}"; shift 2 ;;
       --double) dbl=true; shift ;;
+      -j|--json) json=true; shift ;;
       -h|--help)
-        echo "Usage: oma-use click <x> <y> [--button left|right|middle] [--double]" >&2
+        echo "Usage: oma-use click <x> <y> [--button left|right|middle] [--double] [--json]" >&2
         echo "Click on the live Hyprland desktop via native Wayland zwlr_virtual_pointer_v1 (zero root)." >&2
         exit 0 ;;
       *)
@@ -1208,7 +1235,7 @@ cmd_click() {
     esac
   done
   [[ $x =~ ^-?[0-9]+$ && $y =~ ^-?[0-9]+$ ]] || {
-    echo "Usage: oma-use click <x> <y> [--button left|right|middle] [--double]" >&2
+    echo "Usage: oma-use click <x> <y> [--button left|right|middle] [--double] [--json]" >&2
     exit 1
   }
   local ptr_py minx miny w h rx ry
@@ -1221,37 +1248,60 @@ cmd_click() {
   local args=(click "$rx" "$ry" --width "$w" --height "$h" --button "$button")
   [[ $dbl == true ]] && args+=(--double)
   python3 "$ptr_py" "${args[@]}"
+  if [[ $json == true ]]; then
+    jq -n --argjson x "$x" --argjson y "$y" --arg button "$button" --argjson double "$dbl" \
+      '{ok: true, command: "click", x: $x, y: $y, button: $button, double: $double}'
+  fi
 }
 
 cmd_scroll() {
-  local notches="${1:-}" x="${2:-}" y="${3:-}"
-  if [[ $notches == "-h" || $notches == "--help" ]]; then
-    echo "Usage: oma-use scroll <notches> [x y]" >&2
-    exit 0
-  fi
-  [[ $notches =~ ^[+-]?[0-9]+$ ]] || { echo "Usage: oma-use scroll <notches> [x y]" >&2; exit 1; }
+  local notches="" x="" y="" json=false
+  while [[ $# -gt 0 ]]; do
+    case "$1" in
+      -j|--json) json=true; shift ;;
+      -h|--help)
+        echo "Usage: oma-use scroll <notches> [x y] [--json]" >&2
+        exit 0 ;;
+      *)
+        if [[ -z $notches ]]; then notches="$1"
+        elif [[ -z $x ]]; then x="$1"
+        else y="$1"
+        fi
+        shift ;;
+    esac
+  done
+  [[ $notches =~ ^[+-]?[0-9]+$ ]] || { echo "Usage: oma-use scroll <notches> [x y] [--json]" >&2; exit 1; }
   local ptr_py minx miny w h
   ptr_py=$(lib_file oma-use-bg-pointer.py)
   read -r minx miny w h < <(live_desktop_bounds)
   local args=(scroll "$notches" --width "$w" --height "$h")
   if [[ -n $x && -n $y ]]; then
-    [[ $x =~ ^-?[0-9]+$ && $y =~ ^-?[0-9]+$ ]] || { echo "Usage: oma-use scroll <notches> [x y]" >&2; exit 1; }
+    [[ $x =~ ^-?[0-9]+$ && $y =~ ^-?[0-9]+$ ]] || { echo "Usage: oma-use scroll <notches> [x y] [--json]" >&2; exit 1; }
     local rx=$(( x - minx )) ry=$(( y - miny ))
     (( rx < 0 )) && rx=0
     (( ry < 0 )) && ry=0
     args+=(--x "$rx" --y "$ry")
   fi
   python3 "$ptr_py" "${args[@]}"
+  if [[ $json == true ]]; then
+    if [[ -n $x && -n $y ]]; then
+      jq -n --argjson notches "${notches#+}" --argjson x "$x" --argjson y "$y" \
+        '{ok: true, command: "scroll", notches: $notches, x: $x, y: $y}'
+    else
+      jq -n --argjson notches "${notches#+}" '{ok: true, command: "scroll", notches: $notches}'
+    fi
+  fi
 }
 
 cmd_drag() {
-  local x1="" y1="" x2="" y2="" steps=12 button="left"
+  local x1="" y1="" x2="" y2="" steps=12 button="left" json=false
   while [[ $# -gt 0 ]]; do
     case "$1" in
       --steps)  steps="${2:-12}"; shift 2 ;;
       --button) button="${2:-left}"; shift 2 ;;
+      -j|--json) json=true; shift ;;
       -h|--help)
-        echo "Usage: oma-use drag <x1> <y1> <x2> <y2> [--steps 12] [--button left]" >&2
+        echo "Usage: oma-use drag <x1> <y1> <x2> <y2> [--steps 12] [--button left] [--json]" >&2
         exit 0 ;;
       *)
         if [[ -z $x1 ]]; then x1="$1"
@@ -1263,7 +1313,7 @@ cmd_drag() {
     esac
   done
   [[ $x1 =~ ^-?[0-9]+$ && $y1 =~ ^-?[0-9]+$ && $x2 =~ ^-?[0-9]+$ && $y2 =~ ^-?[0-9]+$ ]] || {
-    echo "Usage: oma-use drag <x1> <y1> <x2> <y2> [--steps 12] [--button left]" >&2
+    echo "Usage: oma-use drag <x1> <y1> <x2> <y2> [--steps 12] [--button left] [--json]" >&2
     exit 1
   }
   local ptr_py minx miny w h
@@ -1273,6 +1323,11 @@ cmd_drag() {
   (( rx1 < 0 )) && rx1=0; (( ry1 < 0 )) && ry1=0
   (( rx2 < 0 )) && rx2=0; (( ry2 < 0 )) && ry2=0
   python3 "$ptr_py" drag "$rx1" "$ry1" "$rx2" "$ry2" --width "$w" --height "$h" --steps "$steps" --button "$button"
+  if [[ $json == true ]]; then
+    jq -n --argjson x1 "$x1" --argjson y1 "$y1" --argjson x2 "$x2" --argjson y2 "$y2" \
+      --argjson steps "$steps" --arg button "$button" \
+      '{ok: true, command: "drag", from: [$x1, $y1], to: [$x2, $y2], steps: $steps, button: $button}'
+  fi
 }
 
 # ---------- cursor ----------
@@ -1286,11 +1341,21 @@ cmd_cursor() {
         hyprctl cursorpos -j | jq -r '"\(.x),\(.y)"'
       fi ;;
     move)
-      local x="${2:-}" y="${3:-}"
-      [[ $x =~ ^[0-9]+$ && $y =~ ^[0-9]+$ ]] || { echo "Usage: oma-use cursor move <x> <y>" >&2; exit 1; }
-      oma_hypr_dispatch "hl.dsp.cursor.move({ x = $x, y = $y })" movecursor "$x" "$y" ;;
+      shift
+      local x="" y="" json=false
+      while [[ $# -gt 0 ]]; do
+        case "$1" in
+          -j|--json) json=true; shift ;;
+          *) if [[ -z $x ]]; then x="$1"; else y="$1"; fi; shift ;;
+        esac
+      done
+      [[ $x =~ ^[0-9]+$ && $y =~ ^[0-9]+$ ]] || { echo "Usage: oma-use cursor move <x> <y> [--json]" >&2; exit 1; }
+      oma_hypr_dispatch "hl.dsp.cursor.move({ x = $x, y = $y })" movecursor "$x" "$y"
+      if [[ $json == true ]]; then
+        jq -n --argjson x "$x" --argjson y "$y" '{ok: true, command: "cursor.move", x: $x, y: $y}'
+      fi ;;
     -h|--help)
-      echo "Usage: oma-use cursor [pos [--json] | move <x> <y>]" >&2; exit 0 ;;
+      echo "Usage: oma-use cursor [pos [--json] | move <x> <y> [--json]]" >&2; exit 0 ;;
     *) echo "Unknown cursor action: $sub" >&2; exit 1 ;;
   esac
 }
@@ -1300,19 +1365,42 @@ cmd_clip() {
   local sub="${1:-}"
   case "$sub" in
     get)
-      command -v wl-paste >/dev/null 2>&1 || { echo "oma-use clip: wl-paste is required" >&2; exit 1; }
-      wl-paste --no-newline ;;
-    set)
-      command -v wl-copy >/dev/null 2>&1 || { echo "oma-use clip: wl-copy is required" >&2; exit 1; }
       shift
-      if [[ $# -gt 0 ]]; then
-        printf '%s' "$*" | wl-copy >/dev/null 2>&1
+      local json=false
+      [[ ${1:-} == "-j" || ${1:-} == "--json" ]] && json=true
+      command -v wl-paste >/dev/null 2>&1 || oma_emit_error "$json" "missing_dep" "${OMA_EXIT_MISSING_DEP:-127}" "oma-use clip: wl-paste is required"
+      if [[ $json == true ]]; then
+        local txt
+        txt=$(wl-paste --no-newline)
+        jq -n --arg text "$txt" --argjson bytes "${#txt}" '{ok: true, command: "clip", action: "get", bytes: $bytes, text: $text}'
       else
-        wl-copy >/dev/null 2>&1
+        wl-paste --no-newline
+      fi ;;
+    set)
+      shift
+      local json=false parts=()
+      while [[ $# -gt 0 ]]; do
+        case "$1" in
+          -j|--json) json=true; shift ;;
+          --) shift; parts+=("$@"); break ;;
+          *) parts+=("$1"); shift ;;
+        esac
+      done
+      command -v wl-copy >/dev/null 2>&1 || oma_emit_error "$json" "missing_dep" "${OMA_EXIT_MISSING_DEP:-127}" "oma-use clip: wl-copy is required"
+      local payload=""
+      if (( ${#parts[@]} > 0 )); then
+        payload="${parts[*]}"
+        printf '%s' "$payload" | wl-copy >/dev/null 2>&1
+      else
+        payload=$(cat)
+        printf '%s' "$payload" | wl-copy >/dev/null 2>&1
+      fi
+      if [[ $json == true ]]; then
+        jq -n --argjson bytes "${#payload}" '{ok: true, command: "clip", action: "set", bytes: $bytes}'
       fi ;;
     -h|--help)
-      echo "Usage: oma-use clip <get | set [text]>" >&2; exit 0 ;;
-    *) echo "Usage: oma-use clip <get | set [text]>" >&2; exit 1 ;;
+      echo "Usage: oma-use clip <get [--json] | set [--json] [text]>" >&2; exit 0 ;;
+    *) echo "Usage: oma-use clip <get [--json] | set [--json] [text]>" >&2; exit 1 ;;
   esac
 }
 
@@ -1446,21 +1534,96 @@ cmd_doctor() {
   fi
 }
 
+# ---------- version & audit ----------
+cmd_version() {
+  local json=false
+  [[ ${1:-} == "-j" || ${1:-} == "--json" ]] && json=true
+  if [[ $json == true ]]; then
+    jq -n \
+      --arg version "$OMA_USE_VERSION" \
+      --argjson ok "${OMA_EXIT_OK:-0}" \
+      --argjson err "${OMA_EXIT_ERR:-1}" \
+      --argjson usage "${OMA_EXIT_USAGE:-2}" \
+      --argjson timeout "${OMA_EXIT_TIMEOUT:-124}" \
+      --argjson blocked "${OMA_EXIT_BLOCKED:-126}" \
+      --argjson missingDep "${OMA_EXIT_MISSING_DEP:-127}" \
+      '{
+        version: $version,
+        schemaVersion: 1,
+        exitCodes: {
+          ok: $ok,
+          error: $err,
+          usage: $usage,
+          timeout: $timeout,
+          blocked: $blocked,
+          missingDep: $missingDep
+        }
+      }'
+  else
+    echo "oma-use $OMA_USE_VERSION"
+  fi
+}
+
+cmd_audit() {
+  local tail_n=20 json=false
+  while [[ $# -gt 0 ]]; do
+    case "$1" in
+      -n|--tail) tail_n="${2:-20}"; shift 2 ;;
+      --tail=*)  tail_n="${1#*=}"; shift ;;
+      -j|--json) json=true; shift ;;
+      -h|--help)
+        echo "Usage: oma-use audit [--tail N] [--json]" >&2
+        echo "Inspect opt-in JSONL audit entries (enabled via OMA_USE_AUDIT=1 or OMA_USE_AUDIT_LOG=PATH)." >&2
+        exit 0 ;;
+      *) echo "Unknown option: $1" >&2; exit 1 ;;
+    esac
+  done
+  [[ $tail_n =~ ^[0-9]+$ ]] || { echo "Invalid --tail: $tail_n" >&2; exit 1; }
+  local log_path enabled=false
+  log_path=$(oma_audit_log_path)
+  if [[ -n ${OMA_USE_AUDIT_LOG:-} || ${OMA_USE_AUDIT:-0} == "1" ]]; then
+    enabled=true
+  fi
+  local entries='[]'
+  if [[ -r $log_path && $tail_n -gt 0 ]]; then
+    entries=$(tail -n "$tail_n" "$log_path" | jq -s '.' 2>/dev/null || echo '[]')
+  fi
+  if [[ $json == true ]]; then
+    jq -n --arg path "$log_path" --argjson enabled "$enabled" --argjson entries "$entries" \
+      '{enabled: $enabled, path: $path, entries: $entries}'
+  else
+    printf 'audit: enabled=%s  path=%s\n' "$enabled" "$log_path"
+    jq -r '.[] | "\(.ts)  \(.tool) \(.command)  session=\(.session)  rc=\(.exitCode)  \(.durationMs)ms\(if .agent then "  agent=" + .agent else "" end)"' <<<"$entries"
+  fi
+}
+
 # ---------- main router ----------
 sub="${1:-}"
 [[ -n $sub ]] || { usage; exit 1; }
 shift
 
+if [[ $sub != "bg" && $sub != "audit" ]] && declare -F oma_audit_init >/dev/null 2>&1; then
+  oma_audit_init "oma-use" "$sub" "live"
+fi
+
+run_helper() {
+  if [[ ${_OMA_AUDIT_ACTIVE:-false} == true ]]; then
+    "$@"
+  else
+    exec "$@"
+  fi
+}
+
 case "$sub" in
   -h|--help|help)  usage; exit 0 ;;
-  -v|--version|version) echo "oma-use $OMA_USE_VERSION"; exit 0 ;;
+  -v|--version|version) cmd_version "$@" ;;
   bg)              exec "$(helper_bin oma-use-bg)" "$@" ;;
   state)           cmd_state "$@" ;;
-  windows|ls)      exec "$(helper_bin omarchy-hyprland-window-list)" "$@" ;;
-  batch)           exec "$(helper_bin omarchy-hyprland-window-batch)" "$@" ;;
+  windows|ls)      run_helper "$(helper_bin omarchy-hyprland-window-list)" "$@" ;;
+  batch)           run_helper "$(helper_bin omarchy-hyprland-window-batch)" "$@" ;;
   window|win)      cmd_window "$@" ;;
   workspace|ws)    cmd_workspace "$@" ;;
-  layout)          exec python3 "$(lib_file oma-use-layout.py)" "$@" ;;
+  layout)          run_helper python3 "$(lib_file oma-use-layout.py)" "$@" ;;
   shot|screenshot) cmd_shot "$@" ;;
   record|rec)      cmd_record "$@" ;;
   launch|open)     cmd_launch "$@" ;;
@@ -1473,6 +1636,7 @@ case "$sub" in
   clip|clipboard)  cmd_clip "$@" ;;
   find|search)     cmd_find "$@" ;;
   doctor)          cmd_doctor "$@" ;;
+  audit)           cmd_audit "$@" ;;
   *)
     echo "oma-use: unknown command '$sub' (run 'oma-use --help')" >&2
     exit 1 ;;

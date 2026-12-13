@@ -37,6 +37,21 @@ for candidate in \
   fi
 done
 
+AUDIT_HELPER=""
+for candidate in \
+  "$OMA_USE_BIN_DIR/../lib/oma-use-audit.sh" \
+  "$OMA_USE_BIN_DIR/../lib/oma-use/oma-use-audit.sh" \
+  "${XDG_DATA_HOME:-$HOME/.local/share}/oma-use/oma-use-audit.sh"; do
+  if [[ -r $candidate ]]; then
+    AUDIT_HELPER="$candidate"
+    break
+  fi
+done
+if [[ -n $AUDIT_HELPER ]]; then
+  # shellcheck source=lib/oma-use-audit.sh
+  source "$AUDIT_HELPER"
+fi
+
 # Optional --session <name> / -S <name> (anywhere before `--`) or OMA_USE_BG_SESSION
 BG_SESSION="${OMA_USE_BG_SESSION:-default}"
 _bg_args=()
@@ -556,6 +571,8 @@ EOF
 }
 
 cmd_stop() {
+  local json=false
+  [[ ${1:-} == "-j" || ${1:-} == "--json" ]] && json=true
   bg_acquire_lifecycle_lock
   local recorded_pid
   recorded_pid=$(bg_read_recorded_pid)
@@ -567,7 +584,11 @@ cmd_stop() {
   fi
   rm -rf "$BG_RT_DIR" 2>/dev/null || true
   bg_write_status_file
-  echo "stopped"
+  if [[ $json == true ]]; then
+    jq -n --arg session "$BG_SESSION" '{ok: true, command: "bg.stop", session: $session, stopped: true}'
+  else
+    echo "stopped"
+  fi
 }
 
 bg_windows_json() {
@@ -1061,8 +1082,8 @@ cmd_run() {
     sleep 0.1
   done
 
-  echo "oma-use bg run: timed out after ${timeout}s waiting for window (log: $log)" >&2
-  return 1
+  oma_emit_error "$json" "timeout" "${OMA_EXIT_TIMEOUT:-124}" \
+    "oma-use bg run: timed out after ${timeout}s waiting for window (log: $log)"
 }
 
 resolve_bg_con_id() {
@@ -1102,10 +1123,13 @@ cmd_close() {
 
 cmd_clean() {
   load_bg_env
-  local ids
+  local json=false
+  [[ ${1:-} == "-j" || ${1:-} == "--json" ]] && json=true
+  local ids closed=0
   ids=$(bg_windows_json | jq -r '.[].id')
   for cid in $ids; do
     SWAYSOCK="$BG_SWAYSOCK" swaymsg "[con_id=$cid] kill" >/dev/null 2>&1 || true
+    (( ++closed ))
   done
   local i count
   for i in $(seq 1 40); do
@@ -1114,7 +1138,11 @@ cmd_clean() {
     sleep 0.05
   done
   bg_write_status_file
-  echo "cleaned"
+  if [[ $json == true ]]; then
+    jq -n --arg session "$BG_SESSION" --argjson closed "$closed" '{ok: true, command: "bg.clean", session: $session, closed: $closed}'
+  else
+    echo "cleaned"
+  fi
 }
 
 bg_norm_dir() {
@@ -1461,10 +1489,19 @@ cmd_type() {
 
 cmd_key() {
   load_bg_env
-  (( $# > 0 )) || { echo "Usage: oma-use bg key <combo...>" >&2; exit 1; }
-  command -v wtype >/dev/null 2>&1 || { echo "oma-use bg key: wtype is required" >&2; exit 1; }
+  local json=false combos=()
+  while [[ $# -gt 0 ]]; do
+    case "$1" in
+      -j|--json) json=true; shift ;;
+      -h|--help) echo "Usage: oma-use bg key [--json] <combo...>" >&2; exit 0 ;;
+      --) shift; combos+=("$@"); break ;;
+      *) combos+=("$1"); shift ;;
+    esac
+  done
+  (( ${#combos[@]} > 0 )) || { echo "Usage: oma-use bg key [--json] <combo...>" >&2; exit 1; }
+  command -v wtype >/dev/null 2>&1 || oma_emit_error "$json" "missing_dep" "${OMA_EXIT_MISSING_DEP:-127}" "oma-use bg key: wtype is required"
   local combo
-  for combo in "$@"; do
+  for combo in "${combos[@]}"; do
     local IFS='+' parts=()
     read -r -a parts <<<"$combo"
     local key="${parts[-1]}"
@@ -1482,6 +1519,12 @@ cmd_key() {
     wargs+=(-k "$key")
     XDG_RUNTIME_DIR="$BG_RT_DIR" WAYLAND_DISPLAY="$BG_WAYLAND_DISPLAY" wtype -s 40 "${wargs[@]}"
   done
+  if [[ $json == true ]]; then
+    local combos_json
+    combos_json=$(printf '%s\n' "${combos[@]}" | jq -R . | jq -s .)
+    jq -n --arg session "$BG_SESSION" --argjson combos "$combos_json" \
+      '{ok: true, command: "bg.key", session: $session, combos: $combos}'
+  fi
 }
 
 cmd_clip() {
@@ -1776,7 +1819,8 @@ cmd_wait() {
         fi
         return 0
       fi
-      (( $(date +%s) >= deadline )) && { echo "oma-use bg wait: timed out after ${timeout}s waiting for title '$title'" >&2; exit 1; }
+      (( $(date +%s) >= deadline )) && oma_emit_error "$json" "timeout" "${OMA_EXIT_TIMEOUT:-124}" \
+        "oma-use bg wait: timed out after ${timeout}s waiting for title '$title'"
       sleep 0.12
     done
   fi
@@ -1796,8 +1840,8 @@ cmd_wait() {
       prev="$cur"
       if (( $(date +%s) >= deadline )); then
         rm -f "$tmpf"
-        echo "oma-use bg wait: timed out after ${timeout}s waiting for frame to settle" >&2
-        exit 1
+        oma_emit_error "$json" "timeout" "${OMA_EXIT_TIMEOUT:-124}" \
+          "oma-use bg wait: timed out after ${timeout}s waiting for frame to settle"
       fi
       sleep "$settle"
     done
@@ -2040,6 +2084,10 @@ cmd_live_fingerprint() {
 sub="${1:-}"
 [[ -n $sub ]] || { usage; exit 1; }
 shift
+
+if declare -F oma_audit_init >/dev/null 2>&1; then
+  oma_audit_init "oma-use-bg" "$sub" "$BG_SESSION"
+fi
 
 case "$sub" in
   -h|--help|help)    usage; exit 0 ;;

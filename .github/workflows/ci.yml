@@ -14,9 +14,9 @@ jobs:
         run: sudo apt-get update && sudo apt-get install -y jq shellcheck
       - name: Syntax check (bash -n & py_compile)
         run: |
-          bash -n bin/oma-use bin/oma-use-bg bin/omarchy-hyprland-window-* lib/oma-use-hypr.sh install.sh uninstall.sh test/run.sh
+          bash -n bin/oma-use bin/oma-use-bg bin/omarchy-hyprland-window-* lib/oma-use-hypr.sh lib/oma-use-audit.sh install.sh uninstall.sh test/run.sh
           python3 -c 'import ast, sys; ast.parse(open(sys.argv[1]).read())' lib/oma-use-bg-pointer.py
       - name: ShellCheck
-        run: shellcheck -x bin/oma-use bin/oma-use-bg bin/omarchy-hyprland-window-* lib/oma-use-hypr.sh install.sh uninstall.sh test/run.sh
+        run: shellcheck -x bin/oma-use bin/oma-use-bg bin/omarchy-hyprland-window-* lib/oma-use-hypr.sh lib/oma-use-audit.sh install.sh uninstall.sh test/run.sh
       - name: Run test suite
         run: ./test/run.sh
